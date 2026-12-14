@@ -1,0 +1,134 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ElectionType {
+  PRESIDENTIAL
+  PARLIAMENTARY
+  REFERENDUM
+  LOCAL
+}
+
+enum ElectionStatus {
+  SETUP
+  ACTIVE
+  CLOSED
+  PUBLISHED
+}
+
+model CitizenRegistry {
+  id            String @id @default(uuid()) @db.Uuid
+  egn_hash      String @unique
+  full_name     String
+  contact_email String
+
+  webauthn_credentials WebAuthnCredential[]
+  voter_eligibility    VoterEligibility[]
+
+  @@map("citizens_registry")
+}
+
+model WebAuthnCredential {
+  id            String @id @default(uuid()) @db.Uuid
+  citizen_id    String @db.Uuid
+  credential_id String @unique
+  public_key    Bytes
+  counter       BigInt @default(0)
+
+  citizen CitizenRegistry @relation(fields: [citizen_id], references: [id], onDelete: Cascade)
+
+  @@index([citizen_id])
+  @@map("webauthn_credentials")
+}
+
+model Election {
+  id                    String         @id @default(uuid()) @db.Uuid
+  title                 String
+  election_type         ElectionType
+  max_selections        Int            @default(1)
+  election_date         DateTime       @db.Date
+  start_time            DateTime
+  end_time              DateTime
+  status                ElectionStatus @default(SETUP)
+  public_key_pem        String         @db.Text
+  private_key_encrypted String         @db.Text
+
+  voter_eligibility VoterEligibility[]
+  ballot_options    BallotOption[]
+  ballot_box        BallotBox[]
+  audit_logs        AuditLog[]
+
+  @@map("elections")
+}
+
+model VoterEligibility {
+  id          String    @id @default(uuid()) @db.Uuid
+  citizen_id  String    @db.Uuid
+  election_id String    @db.Uuid
+  is_eligible Boolean
+  has_voted   Boolean   @default(false)
+  voted_at    DateTime?
+
+  citizen  CitizenRegistry @relation(fields: [citizen_id], references: [id], onDelete: Restrict)
+  election Election        @relation(fields: [election_id], references: [id], onDelete: Cascade)
+
+  @@unique([citizen_id, election_id])
+  @@index([election_id])
+  @@map("voter_eligibility")
+}
+
+model BallotOption {
+  id                String  @id @default(uuid()) @db.Uuid
+  election_id       String  @db.Uuid
+  option_number     Int
+  title             String
+  subtitle_or_party String?
+  is_none_of_above  Boolean @default(false)
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Cascade)
+
+  @@unique([election_id, option_number])
+  @@index([election_id])
+  @@map("ballot_options")
+}
+
+// CRITICAL SECURITY INVARIANT #1:
+// Strictly isolated from citizens_registry and voter_eligibility.
+// NEVER add citizen_id, voter_eligibility_id, egn_hash, session/IP columns,
+// or any foreign key / Prisma relation back to voter identity tables.
+model BallotBox {
+  id             String   @id @default(uuid()) @db.Uuid
+  election_id    String   @db.Uuid
+  encrypted_vote String   @db.Text
+  receipt_hash   String   @unique
+  cast_at        DateTime @default(now())
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@map("ballot_box")
+}
+
+// CRITICAL SECURITY INVARIANT #6:
+// Append-only tamper-evident system audit trail using SHA-256 hash chaining
+// (prev_row_hash -> row_hash). Application code MUST NEVER UPDATE or DELETE rows.
+model AuditLog {
+  id            BigInt   @id @default(autoincrement())
+  election_id   String?  @db.Uuid
+  event_type    String
+  metadata_json Json
+  prev_row_hash String
+  row_hash      String   @unique
+  created_at    DateTime @default(now())
+
+  election Election? @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@index([created_at])
+  @@map("audit_logs")
+}
