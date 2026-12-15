@@ -2,8 +2,51 @@ import crypto from "node:crypto";
 import type { Prisma, PrismaClient } from "@prisma/client";
 
 export const AUDIT_GENESIS_HASH = "0".repeat(64);
+const AUDIT_LOG_ADVISORY_LOCK_KEY = 7391042158;
 
 type AuditDbClient = PrismaClient | Prisma.TransactionClient;
+
+const FORBIDDEN_EGN_KEYS = new Set([
+  "egn",
+  "rawegn",
+  "plainegn",
+  "plaintextegn",
+  "citizenegn",
+  "voteregn",
+]);
+
+/**
+ * Security Invariant #2 safeguard: rejects audit metadata containing raw plain-text EGNs.
+ */
+export function assertNoRawEgnInMetadata(value: unknown, path = "metadata"): void {
+  if (typeof value === "string") {
+    if (/^\d{10}$/.test(value.trim())) {
+      throw new Error(
+        `Security Invariant #2 violation: potential raw 10-digit EGN detected in audit log field "${path}".`
+      );
+    }
+    return;
+  }
+
+  if (Array.isArray(value)) {
+    value.forEach((item, index) =>
+      assertNoRawEgnInMetadata(item, `${path}[${index}]`)
+    );
+    return;
+  }
+
+  if (value !== null && typeof value === "object") {
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      const normalizedKey = key.toLowerCase().replace(/[_-]/g, "");
+      if (FORBIDDEN_EGN_KEYS.has(normalizedKey)) {
+        throw new Error(
+          `Security Invariant #2 violation: forbidden raw EGN key "${key}" in audit metadata.`
+        );
+      }
+      assertNoRawEgnInMetadata(nested, `${path}.${key}`);
+    }
+  }
+}
 
 export interface AuditRowHashInput {
   prevRowHash: string;
@@ -65,6 +108,8 @@ export async function appendAuditLog(
   db: AuditDbClient,
   input: AppendAuditLogInput
 ) {
+  assertNoRawEgnInMetadata(input.metadataJson);
+
   const latest = await db.auditLog.findFirst({
     orderBy: { id: "desc" },
     select: { row_hash: true },
@@ -91,6 +136,22 @@ export async function appendAuditLog(
       row_hash: rowHash,
       created_at: createdAt,
     },
+  });
+}
+
+/**
+ * Serializes concurrent audit_logs appends using a PostgreSQL transaction-scoped advisory lock
+ * so `prev_row_hash -> row_hash` chaining remains strictly linear under concurrent requests.
+ */
+export async function appendAuditLogLocked(
+  prisma: PrismaClient,
+  input: AppendAuditLogInput
+) {
+  assertNoRawEgnInMetadata(input.metadataJson);
+
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${AUDIT_LOG_ADVISORY_LOCK_KEY})`;
+    return appendAuditLog(tx, input);
   });
 }
 
