@@ -15,8 +15,23 @@ const FORBIDDEN_EGN_KEYS = new Set([
   "voteregn",
 ]);
 
+const FORBIDDEN_SECRET_AND_LINKING_KEYS = new Set([
+  "voterkey",
+  "rawvoterkey",
+  "votingkey",
+  "keyhash",
+  "optionid",
+  "optionids",
+  "selectedoption",
+  "selectedoptions",
+  "plaintextvote",
+  "ballotchoice",
+  "receipthash",
+]);
+
 /**
- * Security Invariant #2 safeguard: rejects audit metadata containing raw plain-text EGNs.
+ * Security Invariants #1 & #2 safeguard: rejects audit metadata containing raw plain-text EGNs,
+ * blind voting keys/hashes, receipt hashes, or plaintext ballot choices.
  */
 export function assertNoRawEgnInMetadata(value: unknown, path = "metadata"): void {
   if (typeof value === "string") {
@@ -41,6 +56,11 @@ export function assertNoRawEgnInMetadata(value: unknown, path = "metadata"): voi
       if (FORBIDDEN_EGN_KEYS.has(normalizedKey)) {
         throw new Error(
           `Security Invariant #2 violation: forbidden raw EGN key "${key}" in audit metadata.`
+        );
+      }
+      if (FORBIDDEN_SECRET_AND_LINKING_KEYS.has(normalizedKey)) {
+        throw new Error(
+          `Security Invariant #1 violation: forbidden ballot-linking or secret key "${key}" in audit metadata.`
         );
       }
       assertNoRawEgnInMetadata(nested, `${path}.${key}`);
@@ -140,6 +160,20 @@ export async function appendAuditLog(
 }
 
 /**
+ * Appends a tamper-evident hash-chained row inside an existing Prisma transaction,
+ * acquiring the PostgreSQL transaction-scoped advisory lock first so concurrent
+ * transactions maintain a strictly linear `prev_row_hash -> row_hash` chain.
+ */
+export async function appendAuditLogInTransaction(
+  tx: Prisma.TransactionClient,
+  input: AppendAuditLogInput
+) {
+  assertNoRawEgnInMetadata(input.metadataJson);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${AUDIT_LOG_ADVISORY_LOCK_KEY})`;
+  return appendAuditLog(tx, input);
+}
+
+/**
  * Serializes concurrent audit_logs appends using a PostgreSQL transaction-scoped advisory lock
  * so `prev_row_hash -> row_hash` chaining remains strictly linear under concurrent requests.
  */
@@ -150,8 +184,7 @@ export async function appendAuditLogLocked(
   assertNoRawEgnInMetadata(input.metadataJson);
 
   return prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${AUDIT_LOG_ADVISORY_LOCK_KEY})`;
-    return appendAuditLog(tx, input);
+    return appendAuditLogInTransaction(tx, input);
   });
 }
 

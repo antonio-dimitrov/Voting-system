@@ -60,6 +60,7 @@ model Election {
 
   voter_eligibility VoterEligibility[]
   ballot_options    BallotOption[]
+  voting_tokens     VotingToken[]
   ballot_box        BallotBox[]
   audit_logs        AuditLog[]
 
@@ -98,15 +99,33 @@ model BallotOption {
 }
 
 // CRITICAL SECURITY INVARIANT #1:
-// Strictly isolated from citizens_registry and voter_eligibility.
+// Unlinked blind voting tokens. Strictly isolated from citizens_registry,
+// voter_eligibility, and ballot_box. NEVER add citizen_id, voter_eligibility_id,
+// egn_hash, timestamps, or any relation back to voter identity tables.
+model VotingToken {
+  id          String  @id @default(uuid()) @db.Uuid
+  election_id String  @db.Uuid
+  key_hash    String  @unique
+  is_used     Boolean @default(false)
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@map("voting_tokens")
+}
+
+// CRITICAL SECURITY INVARIANT #1:
+// Strictly isolated from citizens_registry, voter_eligibility, and voting_tokens.
 // NEVER add citizen_id, voter_eligibility_id, egn_hash, session/IP columns,
 // or any foreign key / Prisma relation back to voter identity tables.
+// `cast_at` MUST always be stored truncated/rounded to the UTC hour to prevent
+// timing correlation against voter_eligibility.voted_at.
 model BallotBox {
   id             String   @id @default(uuid()) @db.Uuid
   election_id    String   @db.Uuid
   encrypted_vote String   @db.Text
   receipt_hash   String   @unique
-  cast_at        DateTime @default(now())
+  cast_at        DateTime
 
   election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
 

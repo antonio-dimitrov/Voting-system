@@ -19,13 +19,14 @@ describe("Core Security Invariants & Schema Verification", () => {
     const schemaPath = path.resolve(process.cwd(), "prisma/schema.prisma");
     const schemaText = fs.readFileSync(schemaPath, "utf8");
 
-    // Verify all 7 required tables are mapped
+    // Verify all 8 required tables are mapped
     for (const table of [
       "citizens_registry",
       "webauthn_credentials",
       "elections",
       "voter_eligibility",
       "ballot_options",
+      "voting_tokens",
       "ballot_box",
       "audit_logs",
     ]) {
@@ -35,6 +36,21 @@ describe("Core Security Invariants & Schema Verification", () => {
     // Verify unique composite constraint on voter_eligibility
     expect(schemaText).toContain("@@unique([citizen_id, election_id])");
 
+    // Extract VotingToken model block and verify strict isolation from voter identity & ballot_box
+    const votingTokenMatch = /model\s+VotingToken\s*\{([\s\S]*?)\}/m.exec(
+      schemaText
+    );
+    expect(votingTokenMatch).not.toBeNull();
+    const votingTokenBody = votingTokenMatch![1];
+    expect(votingTokenBody).toMatch(/key_hash\s+String\s+@unique/);
+    expect(votingTokenBody).toMatch(/is_used\s+Boolean\s+@default\(false\)/);
+    expect(votingTokenBody).not.toMatch(/CitizenRegistry/i);
+    expect(votingTokenBody).not.toMatch(/VoterEligibility/i);
+    expect(votingTokenBody).not.toMatch(/BallotBox/i);
+    expect(votingTokenBody).not.toMatch(/citizen_id/i);
+    expect(votingTokenBody).not.toMatch(/voter_eligibility_id/i);
+    expect(votingTokenBody).not.toMatch(/egn_hash/i);
+
     // Extract BallotBox model block and verify strict isolation
     const ballotBoxMatch = /model\s+BallotBox\s*\{([\s\S]*?)\}/m.exec(schemaText);
     expect(ballotBoxMatch).not.toBeNull();
@@ -42,16 +58,17 @@ describe("Core Security Invariants & Schema Verification", () => {
 
     expect(ballotBoxBody).not.toMatch(/CitizenRegistry/i);
     expect(ballotBoxBody).not.toMatch(/VoterEligibility/i);
+    expect(ballotBoxBody).not.toMatch(/VotingToken/i);
     expect(ballotBoxBody).not.toMatch(/citizen_id/i);
     expect(ballotBoxBody).not.toMatch(/voter_eligibility_id/i);
     expect(ballotBoxBody).not.toMatch(/egn_hash/i);
     expect(ballotBoxBody).not.toMatch(/ip_address|session_id/i);
 
-    // Also verify CitizenRegistry and VoterEligibility have no back-relations to BallotBox
+    // Also verify CitizenRegistry and VoterEligibility have no back-relations to BallotBox or VotingToken
     const citizenMatch = /model\s+CitizenRegistry\s*\{([\s\S]*?)\}/m.exec(schemaText);
     const eligibilityMatch = /model\s+VoterEligibility\s*\{([\s\S]*?)\}/m.exec(schemaText);
-    expect(citizenMatch![1]).not.toMatch(/BallotBox|ballot_box/);
-    expect(eligibilityMatch![1]).not.toMatch(/BallotBox|ballot_box/);
+    expect(citizenMatch![1]).not.toMatch(/BallotBox|ballot_box|VotingToken|voting_tokens/);
+    expect(eligibilityMatch![1]).not.toMatch(/BallotBox|ballot_box|VotingToken|voting_tokens/);
   });
 
   it("Election RSA keypair generation & AES-256-GCM private key encryption round-trip and tamper detection", () => {
