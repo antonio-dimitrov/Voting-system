@@ -22,7 +22,7 @@ type CastBallotTxResult =
   | { kind: "NOT_FOUND" }
   | { kind: "ELECTION_NOT_ACTIVE" }
   | { kind: "TOKEN_ALREADY_USED" }
-  | { kind: "CAST"; receiptHash: string; castAtHour: string };
+  | { kind: "CAST"; receiptHash: string };
 
 export async function OPTIONS(request: Request) {
   return handleCorsPreflight(request, "POST, OPTIONS");
@@ -31,12 +31,14 @@ export async function OPTIONS(request: Request) {
 /**
  * Zero-Trust Anonymous Ballot Casting Endpoint (Port 3002).
  *
- * - Accepts cross-origin `POST` from `http://localhost:3000` with NO credentials/cookies.
+ * - Receives shuffled, header-stripped ballots forwarded by the Stateless Mix-Relay (:3001)
+ *   (and allows credential-less CORS `POST` from `http://localhost:3000`).
+ * - NEVER reads or logs client IP addresses, cookies, or identifying headers.
  * - Verifies the unblinded RFC 9474 RSA Blind Signature (`RSABSSA-SHA384-PSS-Randomized`)
  *   against the Authority's pinned public key.
  * - Verifies `receiptHash === SHA-256(encryptedVote)`.
  * - Atomically records `SHA-256(preparedMsg)` in `used_tokens` (UNIQUE double-voting guard),
- *   inserts the encrypted ballot in `ballot_box` with an hour-truncated `cast_at`,
+ *   inserts the encrypted ballot in `ballot_box` with a random UUID v4 PK and ZERO timestamps,
  *   and appends `VOTE_CAST` to the hash-chained `audit_logs` table.
  */
 export async function POST(request: Request) {
@@ -170,7 +172,7 @@ export async function POST(request: Request) {
 
   const tokenHash = await computeTokenHash(preparedMsgBytes);
   const now = new Date();
-  const castAt = truncateToHour(now);
+  const usedAtHour = truncateToHour(now);
 
   let result: CastBallotTxResult;
   try {
@@ -207,7 +209,7 @@ export async function POST(request: Request) {
         data: {
           election_id: electionId,
           token_hash: tokenHash,
-          used_at: castAt,
+          used_at: usedAtHour,
         },
       });
 
@@ -216,25 +218,22 @@ export async function POST(request: Request) {
           election_id: electionId,
           encrypted_vote: encryptedVote,
           receipt_hash: receiptHash,
-          cast_at: castAt,
         },
       });
 
       // Core Security Invariants #1 & #6: Record anonymous VOTE_CAST without
-      // token_hash, preparedMsg, signature, receiptHash, or voter identity.
+      // token_hash, preparedMsg, signature, receiptHash, timestamps, IPs, or voter identity.
       await appendAuditLogInTransaction(tx, {
         electionId,
         eventType: "VOTE_CAST",
         metadataJson: {
           route: "/api/cast",
-          castAtHour: castAt.toISOString(),
         },
       });
 
       return {
         kind: "CAST",
         receiptHash,
-        castAtHour: castAt.toISOString(),
       };
     });
   } catch (err) {
@@ -270,7 +269,6 @@ export async function POST(request: Request) {
         {
           success: true,
           receiptHash: result.receiptHash,
-          castAtHour: result.castAtHour,
         },
         { status: 200, headers: corsHeaders }
       );

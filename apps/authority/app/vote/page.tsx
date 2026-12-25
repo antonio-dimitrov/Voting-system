@@ -119,8 +119,9 @@ export default async function VoterPortalPage() {
         <p className="mt-1.5 text-sm text-emerald-800">
           When you cast a ballot, your browser blinds a random 32-byte token,
           requests a blind signature from the Authority (with PIN2), unblinds
-          locally, encrypts your vote with RSA-OAEP, and posts directly to the
-          isolated Ballot Box with zero cookies.
+          locally, encrypts your vote with RSA-OAEP, and posts with zero cookies
+          to the Stateless Mix-Relay (:3001) for shuffled batch delivery to the
+          isolated Ballot Box (:3002).
         </p>
       </section>
 

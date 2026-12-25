@@ -94,14 +94,45 @@ describe("Zero-Trust Distributed Security Invariants & Dual-Database Isolation",
     expect(usedTokenMatch![1]).toMatch(/token_hash\s+String\s+@unique/);
     expect(usedTokenMatch![1]).not.toMatch(/BallotBox|CitizenRegistry/i);
 
-    // Verify BallotBox has no token or identity links
+    // Verify BallotBox has no token, identity, or timestamp links and uses random UUID PK
     const ballotBoxMatch = /model\s+BallotBox\s*\{([\s\S]*?)\}/m.exec(
       ballotSchema
     );
     expect(ballotBoxMatch).not.toBeNull();
+    expect(ballotBoxMatch![1]).toMatch(/id\s+String\s+@id\s+@default\(uuid\(\)\)\s+@db\.Uuid/);
+    expect(ballotBoxMatch![1]).not.toMatch(/cast_at|DateTime/i);
     expect(ballotBoxMatch![1]).not.toMatch(
       /UsedToken|token_hash|CitizenRegistry|VoterEligibility|ip_address|session_id/i
     );
+  });
+
+  it("Phase B: Relay service has zero database dependencies or Prisma imports", () => {
+    const relayPkg = JSON.parse(
+      fs.readFileSync(
+        path.resolve(process.cwd(), "apps/relay/package.json"),
+        "utf8"
+      )
+    ) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const allDeps = [
+      ...Object.keys(relayPkg.dependencies ?? {}),
+      ...Object.keys(relayPkg.devDependencies ?? {}),
+    ];
+    for (const dep of allDeps) {
+      expect(dep).not.toMatch(/prisma|pg|postgres|mysql|sqlite|mongodb|pino|morgan/i);
+    }
+
+    const relaySrcDir = path.resolve(process.cwd(), "apps/relay/src");
+    const files = fs
+      .readdirSync(relaySrcDir)
+      .filter((f) => f.endsWith(".ts"));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(relaySrcDir, file), "utf8");
+      expect(content).not.toMatch(/@prisma|DATABASE_URL|PrismaClient|node-postgres|\bpg\b/i);
+    }
   });
 
   it("Election RSA keypair generation & offline private key encryption/decryption round-trip", () => {

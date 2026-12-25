@@ -8,6 +8,7 @@ import { LogoutButton } from "@/components/LogoutButton";
 import {
   fetchPublicElectionById,
   getBallotBoxBaseUrl,
+  getRelayBaseUrl,
 } from "@/lib/ballot-box-client";
 import { prisma } from "@/lib/prisma";
 import { requireVoterSession } from "@/lib/session";
@@ -94,6 +95,7 @@ export default async function ElectionBallotPage(context: {
       <ElectionBallotClient
         election={ballotView}
         ballotBoxUrl={getBallotBoxBaseUrl()}
+        relayUrl={getRelayBaseUrl()}
         isEligible={Boolean(eligibility?.is_eligible)}
         initialHasVoted={Boolean(eligibility?.has_voted)}
         expectedCardNumber={citizen?.virtual_id_card?.card_number ?? null}

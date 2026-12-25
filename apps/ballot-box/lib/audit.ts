@@ -44,6 +44,12 @@ const FORBIDDEN_SECRET_AND_LINKING_KEYS = new Set([
   "privatekeypem",
   "newpin1",
   "newpin2",
+  "ip",
+  "ipaddress",
+  "clientip",
+  "xforwardedfor",
+  "xrealip",
+  "useragent",
 ]);
 
 /**

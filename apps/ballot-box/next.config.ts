@@ -4,7 +4,12 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   transpilePackages: ["@evoting/shared-crypto"],
-  serverExternalPackages: ["@prisma-ballot/client", "@prisma/client"],
+  serverExternalPackages: [
+    "@prisma-ballot/client",
+    "@prisma/client",
+    "@cloudflare/blindrsa-ts",
+    "sjcl",
+  ],
   outputFileTracingRoot: path.join(__dirname, "../../"),
 };
 

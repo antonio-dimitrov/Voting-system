@@ -93,13 +93,13 @@ model UsedToken {
 
 // CRITICAL SECURITY INVARIANT #1:
 // Anonymous encrypted ballot store.
-// `cast_at` MUST always be truncated to the UTC hour boundary.
+// Contains ZERO timestamps (no `cast_at`) and uses a random UUID v4 primary key
+// so ballot insertion order and timing cannot be inferred or correlated.
 model BallotBox {
-  id             String   @id @default(uuid()) @db.Uuid
-  election_id    String   @db.Uuid
-  encrypted_vote String   @db.Text
-  receipt_hash   String   @unique
-  cast_at        DateTime
+  id             String @id @default(uuid()) @db.Uuid
+  election_id    String @db.Uuid
+  encrypted_vote String @db.Text
+  receipt_hash   String @unique
 
   election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
 

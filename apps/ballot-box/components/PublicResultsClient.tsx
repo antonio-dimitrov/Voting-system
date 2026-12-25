@@ -56,7 +56,6 @@ interface ResultsApiResponse {
 interface ReceiptVerificationResponse {
   found: boolean;
   receiptHash: string;
-  castAtHour?: string;
   electionId?: string;
   electionTitle?: string;
   electionType?: string;
@@ -335,12 +334,6 @@ export function PublicResultsClient() {
                     ? "Included in the certified PUBLISHED official tally."
                     : "Sealed in the encrypted ballot box awaiting close & offline tally."}
                 </p>
-                {receiptResult.castAtHour && (
-                  <p className="text-emerald-800">
-                    Hour-truncated ballot bucket:{" "}
-                    <span className="font-mono">{receiptResult.castAtHour}</span>
-                  </p>
-                )}
               </div>
             ) : (
               <p className="font-semibold">

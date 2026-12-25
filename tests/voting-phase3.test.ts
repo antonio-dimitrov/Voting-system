@@ -167,6 +167,18 @@ describe("Distributed RFC 9474 Blind-Sign (Authority) + Anonymous Cast (Ballot B
     expect(() =>
       assertNoRawEgnInMetadata({ optionId: OPTION_ID })
     ).toThrow(/Security Invariant #1/);
+    expect(() =>
+      assertNoRawEgnInMetadata({ ip: "127.0.0.1" })
+    ).toThrow(/Security Invariant #1/);
+    expect(() =>
+      assertNoRawEgnInMetadata({ ipAddress: "127.0.0.1" })
+    ).toThrow(/Security Invariant #1/);
+    expect(() =>
+      assertNoRawEgnInMetadata({ xForwardedFor: "203.0.113.1" })
+    ).toThrow(/Security Invariant #1/);
+    expect(() =>
+      assertNoRawEgnInMetadata({ userAgent: "Mozilla/5.0" })
+    ).toThrow(/Security Invariant #1/);
   });
 
   it("CORS OPTIONS /api/cast allows http://localhost:3000 without Allow-Credentials", async () => {
@@ -356,9 +368,11 @@ describe("Distributed RFC 9474 Blind-Sign (Authority) + Anonymous Cast (Ballot B
     const castJson = (await castRes.json()) as {
       success: boolean;
       receiptHash: string;
+      castAtHour?: string;
     };
     expect(castJson.success).toBe(true);
     expect(castJson.receiptHash).toBe(receiptHash);
+    expect(castJson.castAtHour).toBeUndefined();
 
     expect(usedTokenCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({
@@ -367,19 +381,22 @@ describe("Distributed RFC 9474 Blind-Sign (Authority) + Anonymous Cast (Ballot B
       }),
     });
     expect(ballotBoxCreate).toHaveBeenCalledWith({
-      data: expect.objectContaining({
+      data: {
         election_id: ELECTION_ID,
         encrypted_vote: encryptedVote,
         receipt_hash: receiptHash,
-      }),
+      },
     });
+    expect(ballotBoxCreate.mock.calls[0][0].data.cast_at).toBeUndefined();
 
-    // Audit log MUST NOT contain token_hash, receiptHash, or preparedMsg
+    // Audit log MUST NOT contain token_hash, receiptHash, preparedMsg, castAtHour, or IP fields
     const auditMeta = JSON.stringify(
       auditCreate.mock.calls[0][0].data.metadata_json
     );
     expect(auditMeta).not.toContain(expectedTokenHash);
     expect(auditMeta).not.toContain(receiptHash);
+    expect(auditMeta).not.toContain("castAtHour");
+    expect(auditMeta).not.toContain("ipAddress");
   });
 
   it("rejects mismatched receiptHash with 400 and double-spent token_hash with 403", async () => {

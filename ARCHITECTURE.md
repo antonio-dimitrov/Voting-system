@@ -18,6 +18,8 @@ This document defines the authoritative architecture, monorepo layout, dual-data
 └── apps/
     ├── authority/                  # Next.js 15 on Port 3000 (Voter Identity & Blind Signer)
     │   └── prisma/schema.prisma    # Schema A -> postgres-authority:5433/authority_db
+    ├── relay/                      # Fastify Stateless Mix-Relay on Port 3001 (Zero DB, Zero Logging)
+    │   └── src/                    # Header stripping + crypto.randomInt Fisher-Yates batch flusher
     └── ballot-box/                 # Next.js 15 on Port 3002 (Anonymous Ballot Box & Verification)
         └── prisma/schema.prisma    # Schema B -> postgres-ballot:5434/ballot_db
 ```
@@ -26,6 +28,7 @@ This document defines the authoritative architecture, monorepo layout, dual-data
 | --- | --- |
 | Monorepo | npm workspaces (`apps/*`, `packages/*`), `concurrently` dev runner |
 | Authority Service (`apps/authority`) | Next.js 15 (App Router, Port 3000), Prisma Client A (`@prisma-authority/client`) |
+| Stateless Mix-Relay (`apps/relay`) | Fastify (Node.js/TypeScript, Port 3001), zero DB, zero access/IP logging, Fisher-Yates batch mixer |
 | Ballot Box Service (`apps/ballot-box`) | Next.js 15 (App Router, Port 3002), Prisma Client B (`@prisma-ballot/client`) |
 | Authority Database | PostgreSQL 16 container `postgres-authority` on `localhost:5433` (`authority_net`) |
 | Ballot Box Database | PostgreSQL 16 container `postgres-ballot` on `localhost:5434` (`ballot_net`) |
@@ -57,7 +60,7 @@ Two separate PostgreSQL 16 containers run on completely separate Docker bridge n
 - `elections`: `id`, `title`, `election_type`, `max_selections`, `election_date`, `start_time`, `end_time`, `status`, `public_key_pem`, `decree_number`, `decree_hash`, `published_at`, `total_tallied_ballots`, `invalid_ballots_count`, `audit_chain_verified`, `certified_audit_head_hash`
 - `ballot_options`: `id`, `election_id` (FK), `option_number`, `title`, `subtitle_or_party`, `is_none_of_above`, `certified_vote_count`
 - `used_tokens`: `id`, `election_id` (FK), `token_hash` (UNIQUE `SHA-256(preparedMsg)`), `used_at` (UTC-hour truncated)
-- `ballot_box`: `id`, `election_id` (FK), `encrypted_vote`, `receipt_hash` (UNIQUE `SHA-256(encryptedVote)`), `cast_at` (UTC-hour truncated)
+- `ballot_box`: `id` (random UUID v4), `election_id` (FK), `encrypted_vote`, `receipt_hash` (UNIQUE `SHA-256(encryptedVote)`) — zero timestamps (`cast_at` removed)
 - `audit_logs`: `id`, `election_id` (nullable FK), `event_type`, `metadata_json`, `prev_row_hash`, `row_hash` (UNIQUE), `created_at`
 
 ---
@@ -71,12 +74,16 @@ Two separate PostgreSQL 16 containers run on completely separate Docker bridge n
    - Authority verifies JWT, ECDSA P-256 `cardSignature`, and 5-digit `pin2`, atomically locks `voter_eligibility` (`SELECT ... FOR UPDATE`), marks `has_voted = true`, computes `blindSig = await suite.blindSign(authorityPrivateKey, blindedMsg)`, and returns `{ blindSig }`.
    - **Authority NEVER sees `preparedMsg`, `signature`, `encryptedVote`, or the voter's candidate choice.**
 4. **Client Unblinding (Browser)**: Unblinds locally via `signature = await suite.finalize(authorityPublicKey, preparedMsg, blindSig, inv)`.
-5. **Local Ballot Encryption & Receipt Hash (Browser)**: Encrypts `{"optionId": "...", "nonce": "..."}` locally with the election's RSA-OAEP public key (`window.crypto.subtle`), computes `receiptHash = SHA-256(encryptedVote)` locally, and sends `{ electionId, preparedMsg, signature, encryptedVote, receiptHash }` with **`credentials: 'omit'`** directly to `POST http://localhost:3002/api/cast`.
-6. **Ballot Box Verification & Atomic Storage (`POST http://localhost:3002/api/cast`)**:
-   - Clean CORS policy for `http://localhost:3000` **without** `Access-Control-Allow-Credentials`.
+5. **Local Ballot Encryption & Receipt Hash (Browser)**: Encrypts `{"optionId": "...", "nonce": "..."}` locally with the election's RSA-OAEP public key (`window.crypto.subtle`), computes `receiptHash = SHA-256(encryptedVote)` locally, and sends `{ electionId, preparedMsg, signature, encryptedVote, receiptHash }` with **`credentials: 'omit'`** to the Stateless Mix-Relay at `POST http://localhost:3001/relay/cast`.
+6. **Network Anonymization & Mix-Batching (`apps/relay` on Port 3001)**:
+   - Strips all client-identifying headers (`X-Forwarded-For`, `X-Real-IP`, `User-Agent`, `Referer`, `Origin`, `Cookie`) and extra payload fields; ZERO database connection and ZERO access/IP logging.
+   - Immediately responds `202 Accepted` with `{ status: "QUEUED_FOR_MIX_BATCH" }` while holding sanitized ballots in an in-memory buffer.
+   - Every `RELAY_BATCH_INTERVAL_MS` (default `10000` ms), shuffles buffered ballots in-place with a cryptographically secure Fisher-Yates shuffle (`crypto.randomInt`) and forwards each to `POST http://localhost:3002/api/cast` with only `Content-Type: application/json` and `X-Relay-Node: mix-relay-1`.
+7. **Ballot Box Verification & Atomic Storage (`POST http://localhost:3002/api/cast`)**:
+   - Clean CORS policy for `http://localhost:3000` **without** `Access-Control-Allow-Credentials`; zero IP logging.
    - Verifies `receiptHash === SHA-256(encryptedVote)`.
    - Verifies `await suite.verify(authorityPublicKey, signature, preparedMsg)`.
-   - Atomically checks & inserts `token_hash = SHA-256(preparedMsg)` into `used_tokens` (UNIQUE double-voting guard), inserts the anonymous ballot into `ballot_box` with UTC-hour-truncated `cast_at`, and appends `VOTE_CAST` to hash-chained `audit_logs` (without `token_hash`, `preparedMsg`, `signature`, or `receiptHash`).
+   - Atomically checks & inserts `token_hash = SHA-256(preparedMsg)` into `used_tokens` (UNIQUE double-voting guard), inserts the anonymous ballot into `ballot_box` with a random UUID v4 PK and zero timestamps, and appends `VOTE_CAST` to hash-chained `audit_logs` (without `token_hash`, `preparedMsg`, `signature`, `receiptHash`, timestamps, or client IPs).
 
 ---
 
@@ -91,6 +98,11 @@ Two separate PostgreSQL 16 containers run on completely separate Docker bridge n
   - `POST /api/elections/[electionId]/sign-challenge`
   - `POST /api/elections/[electionId]/blind-sign`
   - `POST /api/eligibility/sync-election`, `GET /api/eligibility/stats` (aggregate-only)
+
+### `apps/relay` (Port 3001)
+- API:
+  - `POST /relay/cast` (CORS enabled for `http://localhost:3000`, zero credentials, strips identifying headers, returns `202 Accepted` `{ status: "QUEUED_FOR_MIX_BATCH" }`)
+  - `GET /relay/status` (dev-only health endpoint returning `{ queuedCount, batchIntervalMs }`; disabled in production)
 
 ### `apps/ballot-box` (Port 3002)
 - UI: `/`, `/decrees`, `/results`

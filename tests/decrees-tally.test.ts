@@ -530,7 +530,6 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       const now = Date.now();
       mockPrisma.ballotBox.findUnique.mockResolvedValue({
         receipt_hash: receiptHash,
-        cast_at: new Date("2026-12-16T12:00:00.000Z"),
         election: {
           id: ELECTION_ID,
           title: "Published Referendum",
@@ -555,6 +554,7 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       expect(json.electionStatus).toBe("PUBLISHED");
       expect(json.encrypted_vote).toBeUndefined();
       expect(json.optionId).toBeUndefined();
+      expect(json.castAtHour).toBeUndefined();
     });
 
     it("rejects malformed receipt hashes with 400", async () => {

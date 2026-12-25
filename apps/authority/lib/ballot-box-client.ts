@@ -37,6 +37,14 @@ export function getBallotBoxBaseUrl(): string {
   ).replace(/\/+$/, "");
 }
 
+export function getRelayBaseUrl(): string {
+  return (
+    process.env.RELAY_URL ??
+    process.env.NEXT_PUBLIC_RELAY_URL ??
+    "http://localhost:3001"
+  ).replace(/\/+$/, "");
+}
+
 /**
  * Fetches public election summaries from `GET ${BALLOT_BOX_URL}/api/elections`.
  */

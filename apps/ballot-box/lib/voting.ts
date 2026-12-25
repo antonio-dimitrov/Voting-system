@@ -12,8 +12,7 @@ const MAX_ENCRYPTED_VOTE_BYTES = 512; // Up to 4096-bit RSA ciphertext
 
 /**
  * Truncates a timestamp to the UTC hour boundary (minutes = 0, seconds = 0, ms = 0)
- * to prevent timing correlation across `voter_eligibility.voted_at`, `used_tokens.used_at`,
- * and `ballot_box.cast_at`.
+ * to prevent timing correlation across `voter_eligibility.voted_at` and `used_tokens.used_at`.
  */
 export function truncateToHour(date: Date = new Date()): Date {
   return new Date(

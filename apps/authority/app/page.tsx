@@ -90,7 +90,8 @@ export default async function HomePage() {
             This isolated Authority service verifies voter identity and issues
             RFC 9474 blind signatures (`RSABSSA-SHA384-PSS-Randomized`) without
             ever seeing your ballot token or vote choice. Encrypted ballots are
-            posted directly from your browser with zero cookies to the isolated
+            routed from your browser with zero cookies through the Stateless
+            Mix-Relay (port 3001) before shuffled batch delivery to the isolated
             Ballot Box service ({ballotBoxUrl}).
           </p>
 
@@ -173,7 +174,7 @@ export default async function HomePage() {
             <p className="mt-1 text-xs leading-relaxed text-slate-600">
               Ballots are RSA-OAEP encrypted locally and submitted with{" "}
               <span className="font-mono">credentials: &apos;omit&apos;</span>{" "}
-              directly to the Ballot Box service.
+              through the Stateless Mix-Relay to the Ballot Box service.
             </p>
           </div>
         </section>

@@ -53,7 +53,6 @@ interface EphemeralVoteConfirmation {
   optionTitle: string;
   optionSubtitle: string | null;
   receiptHash: string;
-  castAtHour: string;
 }
 
 interface PendingUnblindedToken {
@@ -114,6 +113,7 @@ function clearPendingToken(electionId: string): void {
 interface ElectionBallotClientProps {
   election: ElectionBallotView;
   ballotBoxUrl: string;
+  relayUrl: string;
   isEligible: boolean;
   initialHasVoted: boolean;
   expectedCardNumber: string | null;
@@ -123,6 +123,7 @@ interface ElectionBallotClientProps {
 export function ElectionBallotClient({
   election,
   ballotBoxUrl,
+  relayUrl,
   isEligible,
   initialHasVoted,
   expectedCardNumber,
@@ -387,9 +388,10 @@ export function ElectionBallotClient({
       // Step 5: Encrypt {"optionId", "nonce"} locally with election RSA-OAEP public key
       // and compute receiptHash = SHA-256(encryptedVote) locally.
       setStatusStep(
-        "Step 5/5: Encrypting ballot with RSA-OAEP & posting anonymously to Ballot Box (no cookies)..."
+        "Step 5/5: Encrypting ballot with RSA-OAEP & sending anonymously to Stateless Mix-Relay (no cookies)..."
       );
       const trimmedBallotBoxUrl = ballotBoxUrl.replace(/\/+$/, "");
+      const trimmedRelayUrl = relayUrl.replace(/\/+$/, "");
 
       let electionPublicKeyPem = election.publicKeyPem;
       try {
@@ -419,8 +421,8 @@ export function ElectionBallotClient({
       );
       const receiptHash = await computeReceiptHash(encryptedVote);
 
-      // Zero-cookie cross-origin cast directly to Ballot Box (port 3002)
-      const castRes = await fetch(`${trimmedBallotBoxUrl}/api/cast`, {
+      // Zero-cookie cross-origin cast through the Stateless Mix-Relay (port 3001)
+      const castRes = await fetch(`${trimmedRelayUrl}/relay/cast`, {
         method: "POST",
         credentials: "omit",
         headers: { "Content-Type": "application/json" },
@@ -434,18 +436,20 @@ export function ElectionBallotClient({
       });
 
       const castData = (await castRes.json()) as {
-        success?: boolean;
-        receiptHash?: string;
-        castAtHour?: string;
+        status?: string;
         error?: string;
       };
 
-      if (!castRes.ok || !castData.success || !castData.receiptHash) {
+      if (
+        castRes.status !== 202 ||
+        castData.status !== "QUEUED_FOR_MIX_BATCH"
+      ) {
         if (castRes.status === 403) {
           clearTokenState();
         }
         throw new Error(
-          castData.error ?? "Encrypted ballot could not be cast at Ballot Box."
+          castData.error ??
+            "Encrypted ballot could not be queued by the Mix-Relay."
         );
       }
 
@@ -454,8 +458,7 @@ export function ElectionBallotClient({
         optionNumber: selectedOption.optionNumber,
         optionTitle: selectedOption.title,
         optionSubtitle: selectedOption.subtitleOrParty,
-        receiptHash: castData.receiptHash,
-        castAtHour: castData.castAtHour ?? "",
+        receiptHash,
       });
       setHasVoted(true);
       setSelectedOptionId(null);
@@ -515,12 +518,12 @@ export function ElectionBallotClient({
           <p className="mt-2 break-all rounded-md bg-slate-900 px-3 py-2 font-mono text-xs text-emerald-300 select-all">
             {confirmation.receiptHash}
           </p>
-          {confirmation.castAtHour && (
-            <p className="mt-2 text-xs text-slate-500">
-              Ballot box hour bucket (anti-correlation):{" "}
-              <span className="font-mono">{confirmation.castAtHour}</span>
-            </p>
-          )}
+        </div>
+
+        <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/90 p-4 text-xs leading-relaxed text-sky-950">
+          Your encrypted ballot has been anonymized by the Relay and queued for
+          the next shuffled batch. You can verify your receipt on /results after
+          polls close.
         </div>
 
         <p className="mt-4 text-xs leading-relaxed text-emerald-900">
@@ -614,7 +617,7 @@ export function ElectionBallotClient({
           <p className="mt-2 text-xs text-slate-500">
             Select one option below, then click{" "}
             <strong>Confirm &amp; Cast</strong> to blind-sign with your 5-digit
-            PIN2 and cast anonymously to the Ballot Box.
+            PIN2 and submit anonymously via the Stateless Mix-Relay.
           </p>
         </div>
         {expectedCardNumber && (

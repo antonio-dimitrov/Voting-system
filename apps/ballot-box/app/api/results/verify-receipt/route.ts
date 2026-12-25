@@ -23,7 +23,6 @@ export async function GET(request: Request) {
     where: { receipt_hash: receiptHash },
     select: {
       receipt_hash: true,
-      cast_at: true,
       election: {
         select: {
           id: true,
@@ -57,7 +56,6 @@ export async function GET(request: Request) {
     {
       found: true,
       receiptHash: ballot.receipt_hash,
-      castAtHour: ballot.cast_at.toISOString(),
       electionId: ballot.election.id,
       electionTitle: ballot.election.title,
       electionType: ballot.election.election_type,
