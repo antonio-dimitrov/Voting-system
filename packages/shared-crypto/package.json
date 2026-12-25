@@ -1,0 +1,21 @@
+{
+  "name": "@evoting/shared-crypto",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./egn": "./src/egn.ts",
+    "./rsa-oaep": "./src/rsa-oaep.ts",
+    "./blind-rsa": "./src/blind-rsa.ts",
+    "./election-keys": "./src/election-keys.ts",
+    "./base64": "./src/base64.ts"
+  },
+  "dependencies": {
+    "@cloudflare/blindrsa-ts": "^0.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

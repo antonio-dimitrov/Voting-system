@@ -1,5 +1,5 @@
 # Dependencies
-/node_modules
+node_modules/
 /.pnp
 .pnp.*
 .yarn/*
@@ -13,7 +13,12 @@
 
 # Next.js
 /.next/
+apps/*/.next/
 /out/
+apps/*/out/
+
+# Generated Prisma clients
+apps/*/generated/
 
 # Production
 /build
@@ -31,7 +36,11 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
+apps/*/.env
+apps/*/.env.*
+!apps/*/.env.example
 
 # TypeScript
 *.tsbuildinfo
 next-env.d.ts
+apps/*/next-env.d.ts

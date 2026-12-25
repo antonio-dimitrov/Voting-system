@@ -6,7 +6,7 @@ import {
   hashEgn,
   parseAndValidateEgn,
   validateEgnForElection,
-} from "../lib/egn";
+} from "@evoting/shared-crypto/egn";
 
 function makeValidEgn(
   year: number,

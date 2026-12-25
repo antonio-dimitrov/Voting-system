@@ -1,0 +1,81 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../../node_modules/@prisma-authority/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("AUTHORITY_DATABASE_URL")
+}
+
+// =============================================================================
+// SCHEMA A: AUTHORITY DATABASE (postgres-authority / authority_db on port 5433)
+//
+// ZERO-TRUST ISOLATION BOUNDARY:
+// This database holds voter identity, Virtual ID Cards, per-election eligibility,
+// and the Authority's RFC 9474 Blind RSA signing keypair.
+// It MUST NEVER contain elections, ballot_options, used_tokens, ballot_box,
+// or audit_logs. It has ZERO connection to ballot_db.
+// =============================================================================
+
+model CitizenRegistry {
+  id            String @id @default(uuid()) @db.Uuid
+  egn_hash      String @unique
+  full_name     String
+  contact_email String
+
+  virtual_id_card   VirtualIdCard?
+  voter_eligibility VoterEligibility[]
+
+  @@map("citizens_registry")
+}
+
+model VirtualIdCard {
+  id              String   @id @default(uuid()) @db.Uuid
+  citizen_id      String   @unique @db.Uuid
+  card_number     String   @unique
+  auth_public_key String   @db.Text
+  sign_public_key String   @db.Text
+  pin1_hash       String   @db.VarChar(255)
+  pin2_hash       String   @db.VarChar(255)
+  puk_hash        String   @db.VarChar(255)
+  pin1_attempts   Int      @default(0)
+  pin2_attempts   Int      @default(0)
+  is_locked       Boolean  @default(false)
+  created_at      DateTime @default(now())
+
+  citizen CitizenRegistry @relation(fields: [citizen_id], references: [id], onDelete: Cascade)
+
+  @@map("virtual_id_cards")
+}
+
+model VoterEligibility {
+  id          String    @id @default(uuid()) @db.Uuid
+  citizen_id  String    @db.Uuid
+  // Logical election identifier owned by Ballot Box (NO cross-DB foreign key).
+  election_id String    @db.Uuid
+  is_eligible Boolean
+  has_voted   Boolean   @default(false)
+  voted_at    DateTime?
+
+  citizen CitizenRegistry @relation(fields: [citizen_id], references: [id], onDelete: Restrict)
+
+  @@unique([citizen_id, election_id])
+  @@index([election_id])
+  @@map("voter_eligibility")
+}
+
+// Stores the Authority's RFC 9474 RSABSSA-SHA384-PSS-Randomized signing keypair.
+// The public key is published via GET /api/blind-public-key for ballot-box verification.
+model AuthorityKey {
+  id              String   @id @default(uuid()) @db.Uuid
+  key_id          String   @unique
+  election_id     String?  @unique @db.Uuid
+  suite           String   @default("RSABSSA-SHA384-PSS-Randomized")
+  public_key_pem  String   @db.Text
+  private_key_pem String   @db.Text
+  is_active       Boolean  @default(true)
+  created_at      DateTime @default(now())
+
+  @@map("authority_keys")
+}

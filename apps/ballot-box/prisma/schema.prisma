@@ -1,0 +1,127 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../../node_modules/@prisma-ballot/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("BALLOT_DATABASE_URL")
+}
+
+// =============================================================================
+// SCHEMA B: BALLOT BOX DATABASE (postgres-ballot / ballot_db on port 5434)
+//
+// ZERO-TRUST ISOLATION BOUNDARY:
+// This database holds elections, ballot_options, used_tokens, ballot_box,
+// and hash-chained audit_logs.
+// It MUST NEVER contain citizens_registry, virtual_id_cards, voter_eligibility,
+// authority_keys, or any column linking a ballot or token back to a voter.
+// It has ZERO connection to authority_db.
+// =============================================================================
+
+enum ElectionType {
+  PRESIDENTIAL
+  PARLIAMENTARY
+  REFERENDUM
+  LOCAL
+}
+
+enum ElectionStatus {
+  SETUP
+  ACTIVE
+  CLOSED
+  PUBLISHED
+}
+
+model Election {
+  id                        String         @id @default(uuid()) @db.Uuid
+  title                     String
+  election_type             ElectionType
+  max_selections            Int            @default(1)
+  election_date             DateTime       @db.Date
+  start_time                DateTime
+  end_time                  DateTime
+  status                    ElectionStatus @default(SETUP)
+  public_key_pem            String         @db.Text
+  decree_number             String?        @unique
+  decree_hash               String?        @unique
+  published_at              DateTime?
+  total_tallied_ballots     Int?
+  invalid_ballots_count     Int?
+  audit_chain_verified      Boolean        @default(false)
+  certified_audit_head_hash String?
+
+  ballot_options BallotOption[]
+  used_tokens    UsedToken[]
+  ballot_box     BallotBox[]
+  audit_logs     AuditLog[]
+
+  @@map("elections")
+}
+
+model BallotOption {
+  id                   String  @id @default(uuid()) @db.Uuid
+  election_id          String  @db.Uuid
+  option_number        Int
+  title                String
+  subtitle_or_party    String?
+  is_none_of_above     Boolean @default(false)
+  certified_vote_count Int?
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Cascade)
+
+  @@unique([election_id, option_number])
+  @@index([election_id])
+  @@map("ballot_options")
+}
+
+// CRITICAL SECURITY INVARIANT #1:
+// Double-voting prevention ledger for unblinded RFC 9474 tokens.
+// Stores ONLY SHA-256(preparedMsg) as `token_hash` UNIQUE.
+// Strictly isolated from ballot_box and has ZERO voter identity columns.
+model UsedToken {
+  id          String   @id @default(uuid()) @db.Uuid
+  election_id String   @db.Uuid
+  token_hash  String   @unique
+  used_at     DateTime
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@map("used_tokens")
+}
+
+// CRITICAL SECURITY INVARIANT #1:
+// Anonymous encrypted ballot store.
+// `cast_at` MUST always be truncated to the UTC hour boundary.
+model BallotBox {
+  id             String   @id @default(uuid()) @db.Uuid
+  election_id    String   @db.Uuid
+  encrypted_vote String   @db.Text
+  receipt_hash   String   @unique
+  cast_at        DateTime
+
+  election Election @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@map("ballot_box")
+}
+
+// CRITICAL SECURITY INVARIANT #6:
+// Append-only tamper-evident system audit trail using SHA-256 hash chaining
+// (prev_row_hash -> row_hash). Application code MUST NEVER UPDATE or DELETE rows.
+model AuditLog {
+  id            BigInt   @id @default(autoincrement())
+  election_id   String?  @db.Uuid
+  event_type    String
+  metadata_json Json
+  prev_row_hash String
+  row_hash      String   @unique
+  created_at    DateTime @default(now())
+
+  election Election? @relation(fields: [election_id], references: [id], onDelete: Restrict)
+
+  @@index([election_id])
+  @@index([created_at])
+  @@map("audit_logs")
+}

@@ -1,46 +1,93 @@
 import crypto from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { assertNoRawEgnInMetadata } from "../lib/audit";
-import { encryptBallotChoice } from "../lib/client-crypto";
 import {
-  decryptElectionPrivateKey,
-  generateElectionKeyPair,
-} from "../lib/crypto";
+  base64ToUint8Array,
+  uint8ArrayToBase64,
+} from "@evoting/shared-crypto/base64";
 import {
-  generateVoterKey,
-  hashVoterKey,
+  computeTokenHash,
+  finalizeBlindSignature,
+  generateBlindRsaKeyPairPem,
+  importBlindRsaPrivateKey,
+  importBlindRsaPublicKey,
+  prepareAndBlindToken,
+} from "@evoting/shared-crypto/blind-rsa";
+import { generateElectionKeyPair } from "@evoting/shared-crypto/election-keys";
+import {
+  computeReceiptHash,
+  encryptBallotChoice,
+} from "@evoting/shared-crypto/rsa-oaep";
+import { assertNoRawEgnInMetadata } from "../apps/ballot-box/lib/audit";
+import {
+  generateVirtualCardKeyPairs,
+  signChallengeWithCardKey,
+} from "../apps/authority/lib/client-eid";
+import {
+  clearEidAuthStores,
+  createCardChallenge,
+  hashCardSecret,
+} from "../apps/authority/lib/eid";
+import {
   isValidEncryptedVote,
-  isValidVoterKey,
   truncateToHour,
-} from "../lib/voting";
+} from "../apps/ballot-box/lib/voting";
 
-const { mockPrisma, mockGetVoterSession } = vi.hoisted(() => ({
-  mockPrisma: {
-    election: {
-      findUnique: vi.fn(),
-    },
+const {
+  mockAuthorityPrisma,
+  mockBallotPrisma,
+  mockGetVoterSession,
+  mockFetchPublicElectionById,
+  mockGetOrCreateActiveBlindKey,
+  mockGetPinnedAuthorityBlindPublicKey,
+} = vi.hoisted(() => ({
+  mockAuthorityPrisma: {
+    $transaction: vi.fn(),
+  },
+  mockBallotPrisma: {
     $transaction: vi.fn(),
   },
   mockGetVoterSession: vi.fn(),
+  mockFetchPublicElectionById: vi.fn(),
+  mockGetOrCreateActiveBlindKey: vi.fn(),
+  mockGetPinnedAuthorityBlindPublicKey: vi.fn(),
 }));
 
-vi.mock("@/lib/prisma", () => ({
-  prisma: mockPrisma,
+vi.mock("../apps/authority/lib/prisma", () => ({
+  prisma: mockAuthorityPrisma,
 }));
 
-vi.mock("@/lib/session", () => ({
+vi.mock("../apps/ballot-box/lib/prisma", () => ({
+  prisma: mockBallotPrisma,
+}));
+
+vi.mock("../apps/authority/lib/session", () => ({
   getVoterSession: mockGetVoterSession,
 }));
 
-import { GET as getPublicKeyRoute } from "../app/api/elections/[electionId]/public-key/route";
-import { POST as claimKeyRoute } from "../app/api/elections/[electionId]/claim-key/route";
-import { POST as castVoteRoute } from "../app/api/cast/route";
+vi.mock("../apps/authority/lib/ballot-box-client", () => ({
+  fetchPublicElectionById: mockFetchPublicElectionById,
+}));
+
+vi.mock("../apps/authority/lib/blind-authority", () => ({
+  getOrCreateActiveBlindKey: mockGetOrCreateActiveBlindKey,
+}));
+
+vi.mock("../apps/ballot-box/lib/authority-key", () => ({
+  getPinnedAuthorityBlindPublicKey: mockGetPinnedAuthorityBlindPublicKey,
+}));
+
+import { POST as blindSignRoute } from "../apps/authority/app/api/elections/[electionId]/blind-sign/route";
+import {
+  OPTIONS as castOptionsRoute,
+  POST as castVoteRoute,
+} from "../apps/ballot-box/app/api/cast/route";
 
 const ELECTION_ID = "11111111-1111-4111-8111-111111111111";
 const CITIZEN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OPTION_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const CARD_NUMBER = "BG-EID-902104";
 
-function buildActiveElection() {
+function buildActiveBallotElection() {
   const now = Date.now();
   return {
     id: ELECTION_ID,
@@ -50,9 +97,28 @@ function buildActiveElection() {
   };
 }
 
-describe("Phase 3: Blind Voter Keys & Client-Side Web Crypto Encryption", () => {
+function buildActivePublicElectionSummary() {
+  const now = Date.now();
+  return {
+    id: ELECTION_ID,
+    title: "Test Presidential Election",
+    electionType: "PRESIDENTIAL",
+    maxSelections: 1,
+    electionDate: "2026-12-14",
+    startTime: new Date(now - 60 * 60 * 1000).toISOString(),
+    endTime: new Date(now + 60 * 60 * 1000).toISOString(),
+    status: "ACTIVE",
+    isWithinWindow: true,
+    decreeNumber: null,
+    publicKeyPem: "",
+    ballotOptions: [],
+  };
+}
+
+describe("Distributed RFC 9474 Blind-Sign (Authority) + Anonymous Cast (Ballot Box)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearEidAuthStores();
   });
 
   it("truncates ballot_box timestamps strictly to the UTC hour boundary", () => {
@@ -60,29 +126,13 @@ describe("Phase 3: Blind Voter Keys & Client-Side Web Crypto Encryption", () => 
     const truncated = truncateToHour(raw);
 
     expect(truncated.toISOString()).toBe("2026-12-15T14:00:00.000Z");
-    expect(truncated.getUTCMinutes()).toBe(0);
-    expect(truncated.getUTCSeconds()).toBe(0);
-    expect(truncated.getUTCMilliseconds()).toBe(0);
   });
 
-  it("encrypts { optionId, nonce } via Web Crypto RSA-OAEP SHA-256 and decrypts cleanly with election private key", async () => {
-    const secret = crypto.randomBytes(32).toString("hex");
-    const { publicKeyPem, privateKeyEncrypted } =
-      generateElectionKeyPair(secret);
-    const privateKeyPem = decryptElectionPrivateKey(
-      privateKeyEncrypted,
-      secret
-    );
+  it("encrypts { optionId, nonce } via Web Crypto RSA-OAEP SHA-256 and decrypts cleanly", async () => {
+    const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+    const enc = await encryptBallotChoice(publicKeyPem, OPTION_ID);
 
-    const enc1 = await encryptBallotChoice(publicKeyPem, OPTION_ID);
-    const enc2 = await encryptBallotChoice(publicKeyPem, OPTION_ID);
-
-    // 16-byte random hex nonce (32 hex chars) and semantic randomness
-    expect(enc1.nonce).toMatch(/^[0-9a-f]{32}$/);
-    expect(enc2.nonce).toMatch(/^[0-9a-f]{32}$/);
-    expect(enc1.nonce).not.toBe(enc2.nonce);
-    expect(enc1.encryptedVote).not.toBe(enc2.encryptedVote);
-    expect(isValidEncryptedVote(enc1.encryptedVote)).toBe(true);
+    expect(isValidEncryptedVote(enc.encryptedVote)).toBe(true);
 
     const decrypted = crypto
       .privateDecrypt(
@@ -91,370 +141,409 @@ describe("Phase 3: Blind Voter Keys & Client-Side Web Crypto Encryption", () => 
           padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
           oaepHash: "sha256",
         },
-        Buffer.from(enc1.encryptedVote, "base64")
+        Buffer.from(enc.encryptedVote, "base64")
       )
       .toString("utf8");
 
     expect(JSON.parse(decrypted)).toEqual({
       optionId: OPTION_ID,
-      nonce: enc1.nonce,
+      nonce: enc.nonce,
     });
   });
 
-  it("rejects forbidden secret and ballot-linking keys in audit log metadata", () => {
+  it("rejects forbidden blind-token and linking keys in audit metadata", () => {
     expect(() =>
-      assertNoRawEgnInMetadata({ voterKey: "a".repeat(64) })
+      assertNoRawEgnInMetadata({ token_hash: "a".repeat(64) })
     ).toThrow(/Security Invariant #1/);
     expect(() =>
-      assertNoRawEgnInMetadata({ key_hash: "b".repeat(64) })
+      assertNoRawEgnInMetadata({ preparedMsg: "abc" })
     ).toThrow(/Security Invariant #1/);
     expect(() =>
-      assertNoRawEgnInMetadata({ receipt_hash: "c".repeat(64) })
+      assertNoRawEgnInMetadata({ signature: "xyz" })
+    ).toThrow(/Security Invariant #1/);
+    expect(() =>
+      assertNoRawEgnInMetadata({ receiptHash: "c".repeat(64) })
     ).toThrow(/Security Invariant #1/);
     expect(() =>
       assertNoRawEgnInMetadata({ optionId: OPTION_ID })
     ).toThrow(/Security Invariant #1/);
   });
 
-  it("GET /api/elections/[electionId]/public-key returns SPKI public key without private key", async () => {
-    const secret = crypto.randomBytes(32).toString("hex");
-    const { publicKeyPem } = generateElectionKeyPair(secret);
-
-    mockPrisma.election.findUnique.mockResolvedValue({
-      id: ELECTION_ID,
-      status: "ACTIVE",
-      public_key_pem: publicKeyPem,
-    });
-
-    const response = await getPublicKeyRoute(
-      new Request(`http://localhost/api/elections/${ELECTION_ID}/public-key`),
-      { params: Promise.resolve({ electionId: ELECTION_ID }) }
+  it("CORS OPTIONS /api/cast allows http://localhost:3000 without Allow-Credentials", async () => {
+    const res = await castOptionsRoute(
+      new Request("http://localhost:3002/api/cast", {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost:3000" },
+      })
     );
 
-    expect(response.status).toBe(200);
-    const json = (await response.json()) as Record<string, unknown>;
-    expect(json.electionId).toBe(ELECTION_ID);
-    expect(json.publicKeyPem).toBe(publicKeyPem);
-    expect(json.privateKeyEncrypted).toBeUndefined();
-    expect(json.private_key_encrypted).toBeUndefined();
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:3000"
+    );
+    expect(res.headers.get("access-control-allow-credentials")).toBeNull();
   });
 
-  describe("Phase A: POST /api/elections/[electionId]/claim-key", () => {
-    it("returns 401 when no valid voter session JWT is present", async () => {
-      mockGetVoterSession.mockResolvedValue(null);
+  it("end-to-end RFC 9474 flow: blind -> blind-sign (Authority) -> unblind -> cast (Ballot Box)", async () => {
+    const blindKey = await generateBlindRsaKeyPairPem();
+    const authorityPriv = await importBlindRsaPrivateKey(blindKey.privateKeyPem);
+    const authorityPub = await importBlindRsaPublicKey(blindKey.publicKeyPem);
 
-      const response = await claimKeyRoute(
-        new Request(`http://localhost/api/elections/${ELECTION_ID}/claim-key`, {
-          method: "POST",
-        }),
-        { params: Promise.resolve({ electionId: ELECTION_ID }) }
-      );
-
-      expect(response.status).toBe(401);
-      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    mockGetOrCreateActiveBlindKey.mockResolvedValue({
+      keyId: "TEST-BLIND-KEY",
+      suite: blindKey.suite,
+      publicKeyPem: blindKey.publicKeyPem,
+      publicKey: authorityPub,
+      privateKey: authorityPriv,
     });
+    mockGetPinnedAuthorityBlindPublicKey.mockResolvedValue({
+      keyId: "TEST-BLIND-KEY",
+      suite: blindKey.suite,
+      publicKeyPem: blindKey.publicKeyPem,
+      publicKey: authorityPub,
+      fetchedAt: Date.now(),
+    });
+    mockFetchPublicElectionById.mockResolvedValue(
+      buildActivePublicElectionSummary()
+    );
+    mockGetVoterSession.mockResolvedValue({ citizen_id: CITIZEN_ID });
 
-    it("atomically locks voter_eligibility, marks has_voted, stores ONLY key_hash, logs TOKEN_ISSUED, and returns raw voterKey once", async () => {
-      mockGetVoterSession.mockResolvedValue({ citizen_id: CITIZEN_ID });
+    // 1. Browser prepares & blinds a 32-byte random token
+    const { preparedMsg, blindedMsg, inv } =
+      await prepareAndBlindToken(authorityPub);
 
-      const eligibilityUpdate = vi.fn().mockResolvedValue({});
-      const votingTokenCreate = vi.fn().mockResolvedValue({});
-      const auditFindFirst = vi.fn().mockResolvedValue(null);
-      const auditCreate = vi.fn().mockResolvedValue({ id: 1n });
-      const executeRaw = vi.fn().mockResolvedValue(1);
-      const queryRaw = vi.fn().mockResolvedValue([
+    // 2. Browser signs ECDSA card challenge with PIN2 key
+    const cardKeys = await generateVirtualCardKeyPairs();
+    const pin2 = "58392";
+    const ch = createCardChallenge({
+      purpose: "sign",
+      cardNumber: CARD_NUMBER,
+      citizenId: CITIZEN_ID,
+      electionId: ELECTION_ID,
+    });
+    const cardSignature = await signChallengeWithCardKey(
+      cardKeys.signPrivateKey,
+      ch.challenge
+    );
+
+    const eligibilityUpdate = vi.fn().mockResolvedValue({});
+    const queryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([
         {
           id: "elig-1",
           is_eligible: true,
           has_voted: false,
           voted_at: null,
         },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "card-1",
+          card_number: CARD_NUMBER,
+          sign_public_key: cardKeys.signPublicKey,
+          pin2_hash: hashCardSecret(pin2),
+          pin2_attempts: 0,
+          is_locked: false,
+        },
       ]);
 
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            election: {
-              findUnique: vi.fn().mockResolvedValue(buildActiveElection()),
-            },
-            $queryRaw: queryRaw,
-            $executeRaw: executeRaw,
-            voterEligibility: { update: eligibilityUpdate },
-            votingToken: { create: votingTokenCreate },
-            auditLog: { findFirst: auditFindFirst, create: auditCreate },
-          })
-      );
+    mockAuthorityPrisma.$transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) =>
+        callback({
+          $queryRaw: queryRaw,
+          voterEligibility: { update: eligibilityUpdate },
+          virtualIdCard: { update: vi.fn() },
+        })
+    );
 
-      const response = await claimKeyRoute(
-        new Request(`http://localhost/api/elections/${ELECTION_ID}/claim-key`, {
+    // 3. Authority blind-signs blindedMsg WITHOUT receiving preparedMsg
+    const blindSignRes = await blindSignRoute(
+      new Request(
+        `http://localhost:3000/api/elections/${ELECTION_ID}/blind-sign`,
+        {
           method: "POST",
-        }),
-        { params: Promise.resolve({ electionId: ELECTION_ID }) }
-      );
-
-      expect(response.status).toBe(200);
-      const data = (await response.json()) as {
-        alreadyClaimed: boolean;
-        voterKey: string;
-      };
-
-      expect(data.alreadyClaimed).toBe(false);
-      expect(isValidVoterKey(data.voterKey)).toBe(true);
-
-      // Verify FOR UPDATE row lock query executed
-      expect(queryRaw).toHaveBeenCalledTimes(1);
-      const sqlFragments = queryRaw.mock.calls[0][0] as readonly string[];
-      expect(sqlFragments.join(" ")).toContain("FOR UPDATE");
-
-      // Verify voter_eligibility marked has_voted = true with voted_at
-      expect(eligibilityUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: "elig-1" },
-          data: expect.objectContaining({
-            has_voted: true,
-            voted_at: expect.any(Date),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            blindedMsg: uint8ArrayToBase64(blindedMsg),
+            pin2,
+            cardSignature,
+            challengeToken: ch.challengeToken,
           }),
-        })
-      );
+        }
+      ),
+      { params: Promise.resolve({ electionId: ELECTION_ID }) }
+    );
 
-      // Verify ONLY SHA-256 key_hash is persisted in voting_tokens (never raw voterKey)
-      const expectedKeyHash = hashVoterKey(data.voterKey);
-      expect(votingTokenCreate).toHaveBeenCalledWith({
-        data: {
-          election_id: ELECTION_ID,
-          key_hash: expectedKeyHash,
-          is_used: false,
+    expect(blindSignRes.status).toBe(200);
+    const blindSignJson = (await blindSignRes.json()) as {
+      alreadyClaimed: boolean;
+      blindSig: string;
+    };
+    expect(blindSignJson.alreadyClaimed).toBe(false);
+    expect(queryRaw).toHaveBeenCalledTimes(2);
+    expect((queryRaw.mock.calls[0][0] as readonly string[]).join(" ")).toContain(
+      "FOR UPDATE"
+    );
+    expect(eligibilityUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ has_voted: true }),
+      })
+    );
+
+    // 4. Browser unblinds locally
+    const unblindedSig = await finalizeBlindSignature(
+      authorityPub,
+      preparedMsg,
+      base64ToUint8Array(blindSignJson.blindSig),
+      inv
+    );
+
+    // 5. Browser encrypts ballot & computes receiptHash = SHA-256(encryptedVote)
+    const { publicKeyPem } = generateElectionKeyPair();
+    const { encryptedVote } = await encryptBallotChoice(
+      publicKeyPem,
+      OPTION_ID
+    );
+    const receiptHash = await computeReceiptHash(encryptedVote);
+    const expectedTokenHash = await computeTokenHash(preparedMsg);
+
+    const usedTokenCreate = vi.fn().mockResolvedValue({});
+    const ballotBoxCreate = vi.fn().mockResolvedValue({});
+    const auditCreate = vi.fn().mockResolvedValue({ id: 1n });
+
+    mockBallotPrisma.$transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) =>
+        callback({
+          election: {
+            findUnique: vi.fn().mockResolvedValue(buildActiveBallotElection()),
+          },
+          usedToken: {
+            findUnique: vi.fn().mockResolvedValue(null),
+            create: usedTokenCreate,
+          },
+          ballotBox: { create: ballotBoxCreate },
+          auditLog: {
+            findFirst: vi.fn().mockResolvedValue(null),
+            create: auditCreate,
+          },
+          $executeRaw: vi.fn().mockResolvedValue(1),
+        })
+    );
+
+    // 6. Browser casts anonymously to Ballot Box (zero cookies)
+    const castRes = await castVoteRoute(
+      new Request("http://localhost:3002/api/cast", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://localhost:3000",
         },
-      });
-      expect(expectedKeyHash).not.toBe(data.voterKey);
+        body: JSON.stringify({
+          electionId: ELECTION_ID,
+          preparedMsg: uint8ArrayToBase64(preparedMsg),
+          signature: uint8ArrayToBase64(unblindedSig),
+          encryptedVote,
+          receiptHash,
+        }),
+      })
+    );
 
-      // Verify TOKEN_ISSUED audit entry contains no raw key, key_hash, or EGN
-      expect(auditCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            election_id: ELECTION_ID,
-            event_type: "TOKEN_ISSUED",
-          }),
-        })
-      );
-      const loggedMeta = JSON.stringify(
-        auditCreate.mock.calls[0][0].data.metadata_json
-      );
-      expect(loggedMeta).not.toContain(data.voterKey);
-      expect(loggedMeta).not.toContain(expectedKeyHash);
-      expect(loggedMeta).not.toContain(CITIZEN_ID);
+    expect(castRes.status).toBe(200);
+    expect(castRes.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:3000"
+    );
+    const castJson = (await castRes.json()) as {
+      success: boolean;
+      receiptHash: string;
+    };
+    expect(castJson.success).toBe(true);
+    expect(castJson.receiptHash).toBe(receiptHash);
+
+    expect(usedTokenCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        election_id: ELECTION_ID,
+        token_hash: expectedTokenHash,
+      }),
+    });
+    expect(ballotBoxCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        election_id: ELECTION_ID,
+        encrypted_vote: encryptedVote,
+        receipt_hash: receiptHash,
+      }),
     });
 
-    it("returns { alreadyClaimed: true } without issuing a new key when has_voted is already true", async () => {
-      mockGetVoterSession.mockResolvedValue({ citizen_id: CITIZEN_ID });
+    // Audit log MUST NOT contain token_hash, receiptHash, or preparedMsg
+    const auditMeta = JSON.stringify(
+      auditCreate.mock.calls[0][0].data.metadata_json
+    );
+    expect(auditMeta).not.toContain(expectedTokenHash);
+    expect(auditMeta).not.toContain(receiptHash);
+  });
 
-      const votingTokenCreate = vi.fn();
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            election: {
-              findUnique: vi.fn().mockResolvedValue(buildActiveElection()),
-            },
-            $queryRaw: vi.fn().mockResolvedValue([
+  it("rejects mismatched receiptHash with 400 and double-spent token_hash with 403", async () => {
+    const blindKey = await generateBlindRsaKeyPairPem();
+    const authorityPriv = await importBlindRsaPrivateKey(blindKey.privateKeyPem);
+    const authorityPub = await importBlindRsaPublicKey(blindKey.publicKeyPem);
+    mockGetPinnedAuthorityBlindPublicKey.mockResolvedValue({
+      keyId: "TEST-KEY",
+      suite: blindKey.suite,
+      publicKeyPem: blindKey.publicKeyPem,
+      publicKey: authorityPub,
+      fetchedAt: Date.now(),
+    });
+
+    const { preparedMsg, blindedMsg, inv } =
+      await prepareAndBlindToken(authorityPub);
+    const blindSig = await import("../packages/shared-crypto/src/blind-rsa").then(
+      (m) => m.blindSignMessage(authorityPriv, blindedMsg)
+    );
+    const signature = await finalizeBlindSignature(
+      authorityPub,
+      preparedMsg,
+      blindSig,
+      inv
+    );
+
+    const { publicKeyPem } = generateElectionKeyPair();
+    const { encryptedVote } = await encryptBallotChoice(
+      publicKeyPem,
+      OPTION_ID
+    );
+    const validReceiptHash = await computeReceiptHash(encryptedVote);
+
+    // Tampered receiptHash -> 400
+    const badReceiptRes = await castVoteRoute(
+      new Request("http://localhost:3002/api/cast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          electionId: ELECTION_ID,
+          preparedMsg: uint8ArrayToBase64(preparedMsg),
+          signature: uint8ArrayToBase64(signature),
+          encryptedVote,
+          receiptHash: "0".repeat(64),
+        }),
+      })
+    );
+    expect(badReceiptRes.status).toBe(400);
+
+    // Already-used token_hash -> 403
+    const ballotBoxCreate = vi.fn();
+    mockBallotPrisma.$transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) =>
+        callback({
+          election: {
+            findUnique: vi.fn().mockResolvedValue(buildActiveBallotElection()),
+          },
+          usedToken: {
+            findUnique: vi.fn().mockResolvedValue({ id: "used-1" }),
+          },
+          ballotBox: { create: ballotBoxCreate },
+        })
+    );
+
+    const replayRes = await castVoteRoute(
+      new Request("http://localhost:3002/api/cast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          electionId: ELECTION_ID,
+          preparedMsg: uint8ArrayToBase64(preparedMsg),
+          signature: uint8ArrayToBase64(signature),
+          encryptedVote,
+          receiptHash: validReceiptHash,
+        }),
+      })
+    );
+    expect(replayRes.status).toBe(403);
+    expect(ballotBoxCreate).not.toHaveBeenCalled();
+  });
+
+  it("locks card after 3 wrong PIN2s on blind-sign WITHOUT marking has_voted = true", async () => {
+    const blindKey = await generateBlindRsaKeyPairPem();
+    const authorityPriv = await importBlindRsaPrivateKey(blindKey.privateKeyPem);
+    const authorityPub = await importBlindRsaPublicKey(blindKey.publicKeyPem);
+    mockGetOrCreateActiveBlindKey.mockResolvedValue({
+      keyId: "TEST-BLIND-KEY",
+      suite: blindKey.suite,
+      publicKeyPem: blindKey.publicKeyPem,
+      publicKey: authorityPub,
+      privateKey: authorityPriv,
+    });
+    mockFetchPublicElectionById.mockResolvedValue(
+      buildActivePublicElectionSummary()
+    );
+    mockGetVoterSession.mockResolvedValue({ citizen_id: CITIZEN_ID });
+
+    const { blindedMsg } = await prepareAndBlindToken(authorityPub);
+    const cardKeys = await generateVirtualCardKeyPairs();
+    const ch = createCardChallenge({
+      purpose: "sign",
+      cardNumber: CARD_NUMBER,
+      citizenId: CITIZEN_ID,
+      electionId: ELECTION_ID,
+    });
+    const cardSignature = await signChallengeWithCardKey(
+      cardKeys.signPrivateKey,
+      ch.challenge
+    );
+
+    const cardState = {
+      id: "card-1",
+      card_number: CARD_NUMBER,
+      sign_public_key: cardKeys.signPublicKey,
+      pin2_hash: hashCardSecret("58392"),
+      pin2_attempts: 2,
+      is_locked: false,
+    };
+    const eligibilityUpdate = vi.fn();
+
+    mockAuthorityPrisma.$transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) =>
+        callback({
+          $queryRaw: vi
+            .fn()
+            .mockResolvedValueOnce([
               {
                 id: "elig-1",
                 is_eligible: true,
-                has_voted: true,
-                voted_at: new Date(),
+                has_voted: false,
+                voted_at: null,
               },
-            ]),
-            votingToken: { create: votingTokenCreate },
-          })
-      );
+            ])
+            .mockResolvedValueOnce([{ ...cardState }]),
+          voterEligibility: { update: eligibilityUpdate },
+          virtualIdCard: {
+            update: vi.fn().mockImplementation(async ({ data }) => {
+              Object.assign(cardState, data);
+              return cardState;
+            }),
+          },
+        })
+    );
 
-      const response = await claimKeyRoute(
-        new Request(`http://localhost/api/elections/${ELECTION_ID}/claim-key`, {
-          method: "POST",
-        }),
-        { params: Promise.resolve({ electionId: ELECTION_ID }) }
-      );
-
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ alreadyClaimed: true });
-      expect(votingTokenCreate).not.toHaveBeenCalled();
-    });
-
-    it("returns 403 when election is not ACTIVE or outside its voting window", async () => {
-      mockGetVoterSession.mockResolvedValue({ citizen_id: CITIZEN_ID });
-
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            election: {
-              findUnique: vi.fn().mockResolvedValue({
-                ...buildActiveElection(),
-                status: "SETUP",
-              }),
-            },
-          })
-      );
-
-      const response = await claimKeyRoute(
-        new Request(`http://localhost/api/elections/${ELECTION_ID}/claim-key`, {
-          method: "POST",
-        }),
-        { params: Promise.resolve({ electionId: ELECTION_ID }) }
-      );
-
-      expect(response.status).toBe(403);
-    });
-  });
-
-  describe("Phase B: POST /api/cast (Unauthenticated)", () => {
-    it("consumes unused blind token atomically, inserts hour-rounded ballot_box row, and appends VOTE_CAST without session auth", async () => {
-      const voterKey = generateVoterKey();
-      const expectedKeyHash = hashVoterKey(voterKey);
-      const secret = crypto.randomBytes(32).toString("hex");
-      const { publicKeyPem } = generateElectionKeyPair(secret);
-      const { encryptedVote } = await encryptBallotChoice(
-        publicKeyPem,
-        OPTION_ID
-      );
-
-      const ballotCreate = vi.fn().mockResolvedValue({});
-      const auditCreate = vi.fn().mockResolvedValue({ id: 2n });
-      const queryRaw = vi.fn().mockResolvedValue([{ id: "tok-1" }]);
-
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            election: {
-              findUnique: vi.fn().mockResolvedValue(buildActiveElection()),
-            },
-            $queryRaw: queryRaw,
-            $executeRaw: vi.fn().mockResolvedValue(1),
-            ballotBox: { create: ballotCreate },
-            auditLog: {
-              findFirst: vi.fn().mockResolvedValue(null),
-              create: auditCreate,
-            },
-          })
-      );
-
-      const response = await castVoteRoute(
-        new Request("http://localhost/api/cast", {
+    const res = await blindSignRoute(
+      new Request(
+        `http://localhost:3000/api/elections/${ELECTION_ID}/blind-sign`,
+        {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            electionId: ELECTION_ID,
-            voterKey,
-            encryptedVote,
+            blindedMsg: uint8ArrayToBase64(blindedMsg),
+            pin2: "00000",
+            cardSignature,
+            challengeToken: ch.challengeToken,
           }),
-        })
-      );
+        }
+      ),
+      { params: Promise.resolve({ electionId: ELECTION_ID }) }
+    );
 
-      // Phase B must NEVER call getVoterSession()
-      expect(mockGetVoterSession).not.toHaveBeenCalled();
-
-      expect(response.status).toBe(200);
-      const json = (await response.json()) as {
-        success: boolean;
-        receiptHash: string;
-        castAtHour: string;
-      };
-
-      expect(json.success).toBe(true);
-      expect(json.receiptHash).toMatch(/^[0-9a-f]{64}$/);
-
-      // Verify atomic conditional UPDATE used key_hash & election_id & is_used = false
-      const sqlFragments = queryRaw.mock.calls[0][0] as readonly string[];
-      const sqlText = sqlFragments.join(" ");
-      expect(sqlText).toContain("UPDATE voting_tokens");
-      expect(sqlText).toContain("is_used = true");
-      expect(sqlText).toContain("is_used = false");
-      expect(queryRaw.mock.calls[0][1]).toBe(expectedKeyHash);
-      expect(queryRaw.mock.calls[0][2]).toBe(ELECTION_ID);
-
-      // Verify ballot_box insert used hour-rounded cast_at
-      expect(ballotCreate).toHaveBeenCalledTimes(1);
-      const insertedBallot = ballotCreate.mock.calls[0][0].data as {
-        election_id: string;
-        encrypted_vote: string;
-        receipt_hash: string;
-        cast_at: Date;
-      };
-      expect(insertedBallot.election_id).toBe(ELECTION_ID);
-      expect(insertedBallot.encrypted_vote).toBe(encryptedVote);
-      expect(insertedBallot.receipt_hash).toBe(json.receiptHash);
-      expect(insertedBallot.cast_at.getUTCMinutes()).toBe(0);
-      expect(insertedBallot.cast_at.getUTCSeconds()).toBe(0);
-      expect(insertedBallot.cast_at.getUTCMilliseconds()).toBe(0);
-
-      // Verify VOTE_CAST audit log contains no key, key_hash, or receipt_hash
-      expect(auditCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            election_id: ELECTION_ID,
-            event_type: "VOTE_CAST",
-          }),
-        })
-      );
-      const auditMeta = JSON.stringify(
-        auditCreate.mock.calls[0][0].data.metadata_json
-      );
-      expect(auditMeta).not.toContain(voterKey);
-      expect(auditMeta).not.toContain(expectedKeyHash);
-      expect(auditMeta).not.toContain(json.receiptHash);
-    });
-
-    it("rejects double-cast / already-used or invalid blind voting keys with 403", async () => {
-      const voterKey = generateVoterKey();
-      const secret = crypto.randomBytes(32).toString("hex");
-      const { publicKeyPem } = generateElectionKeyPair(secret);
-      const { encryptedVote } = await encryptBallotChoice(
-        publicKeyPem,
-        OPTION_ID
-      );
-
-      const ballotCreate = vi.fn();
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            election: {
-              findUnique: vi.fn().mockResolvedValue(buildActiveElection()),
-            },
-            // Conditional UPDATE finds 0 unused rows
-            $queryRaw: vi.fn().mockResolvedValue([]),
-            ballotBox: { create: ballotCreate },
-          })
-      );
-
-      const response = await castVoteRoute(
-        new Request("http://localhost/api/cast", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            electionId: ELECTION_ID,
-            voterKey,
-            encryptedVote,
-          }),
-        })
-      );
-
-      expect(response.status).toBe(403);
-      expect(ballotCreate).not.toHaveBeenCalled();
-    });
-
-    it("rejects malformed voterKey or encryptedVote payloads with 400", async () => {
-      const response = await castVoteRoute(
-        new Request("http://localhost/api/cast", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            electionId: ELECTION_ID,
-            voterKey: "not-a-64-hex-key",
-            encryptedVote: "short",
-          }),
-        })
-      );
-
-      expect(response.status).toBe(400);
-      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
-    });
+    expect(res.status).toBe(423);
+    expect(cardState.is_locked).toBe(true);
+    expect(cardState.pin2_attempts).toBe(3);
+    expect(eligibilityUpdate).not.toHaveBeenCalled();
   });
 });

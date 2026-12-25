@@ -7,7 +7,7 @@ import {
   extractClientIp,
   recordFailedAttempt,
   resetRateLimitStore,
-} from "../lib/security";
+} from "../apps/authority/lib/security";
 
 describe("Security Hardening: IP Rate Limiting & Bot User-Agent Filtering", () => {
   beforeEach(() => {

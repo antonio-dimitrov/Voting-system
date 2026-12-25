@@ -1,0 +1,50 @@
+services:
+  postgres-authority:
+    image: postgres:16-alpine
+    container_name: postgres-authority
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: authority_db
+      POSTGRES_USER: authority
+      POSTGRES_PASSWORD: authority_pass
+    ports:
+      - "5433:5432"
+    networks:
+      - authority_net
+    volumes:
+      - authority_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authority -d authority_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  postgres-ballot:
+    image: postgres:16-alpine
+    container_name: postgres-ballot
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ballot_db
+      POSTGRES_USER: ballot
+      POSTGRES_PASSWORD: ballot_pass
+    ports:
+      - "5434:5432"
+    networks:
+      - ballot_net
+    volumes:
+      - ballot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ballot -d ballot_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  authority_net:
+    driver: bridge
+  ballot_net:
+    driver: bridge
+
+volumes:
+  authority_pgdata:
+  ballot_pgdata:

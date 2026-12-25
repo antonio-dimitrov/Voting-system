@@ -1,42 +1,29 @@
 {
-  "name": "bg-multi-election-evoting",
-  "version": "0.1.0",
+  "name": "bg-multi-election-evoting-monorepo",
+  "version": "0.2.0",
   "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint",
+    "dev": "concurrently -n authority,ballot-box -c green,amber \"npm run dev --workspace=@evoting/authority\" \"npm run dev --workspace=@evoting/ballot-box\"",
+    "dev:authority": "npm run dev --workspace=@evoting/authority",
+    "dev:ballot-box": "npm run dev --workspace=@evoting/ballot-box",
+    "build": "npm run build --workspace=@evoting/authority && npm run build --workspace=@evoting/ballot-box",
+    "build:authority": "npm run build --workspace=@evoting/authority",
+    "build:ballot-box": "npm run build --workspace=@evoting/ballot-box",
+    "db:generate": "npm run db:generate --workspace=@evoting/authority && npm run db:generate --workspace=@evoting/ballot-box",
+    "db:push": "npm run db:push --workspace=@evoting/authority && npm run db:push --workspace=@evoting/ballot-box",
+    "db:seed": "npm run db:seed --workspace=@evoting/authority && npm run db:seed --workspace=@evoting/ballot-box",
+    "lint": "npm run lint --workspace=@evoting/authority && npm run lint --workspace=@evoting/ballot-box",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "db:validate": "prisma validate",
-    "db:generate": "prisma generate",
-    "db:migrate": "prisma migrate dev",
-    "db:push": "prisma db push",
-    "db:seed": "prisma db seed"
-  },
-  "prisma": {
-    "seed": "tsx prisma/seed.ts"
-  },
-  "dependencies": {
-    "@prisma/client": "^6.19.0",
-    "@simplewebauthn/browser": "^14.2.0",
-    "@simplewebauthn/server": "^14.2.0",
-    "jose": "^6.3.1",
-    "next": "^15.5.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "test:watch": "vitest"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.1.0",
     "@types/node": "^22.15.0",
-    "@types/react": "^19.1.0",
-    "@types/react-dom": "^19.1.0",
+    "concurrently": "^9.1.2",
     "dotenv": "^16.5.0",
-    "eslint": "^9.25.0",
-    "eslint-config-next": "^15.5.0",
-    "prisma": "^6.19.0",
-    "tailwindcss": "^4.1.0",
     "tsx": "^4.20.0",
     "typescript": "^5.8.3",
     "vitest": "^3.2.0"

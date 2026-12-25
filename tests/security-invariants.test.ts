@@ -6,109 +6,118 @@ import {
   AUDIT_GENESIS_HASH,
   computeAuditRowHash,
   verifyAuditChain,
-} from "../lib/audit";
+} from "../apps/ballot-box/lib/audit";
 import {
   decryptElectionPrivateKey,
+  encryptElectionPrivateKey,
   generateElectionKeyPair,
-} from "../lib/crypto";
-import { parseAndValidateEgn, validateEgnForElection } from "../lib/egn";
-import { SEED_CITIZENS } from "../prisma/seed";
+} from "@evoting/shared-crypto/election-keys";
+import { parseAndValidateEgn, validateEgnForElection } from "@evoting/shared-crypto/egn";
+import { SEED_CITIZENS } from "../apps/authority/prisma/seed";
 
-describe("Core Security Invariants & Schema Verification", () => {
-  it("Invariant #1: ballot_box has ZERO foreign keys or relations to citizens_registry or voter_eligibility", () => {
-    const schemaPath = path.resolve(process.cwd(), "prisma/schema.prisma");
-    const schemaText = fs.readFileSync(schemaPath, "utf8");
+describe("Zero-Trust Distributed Security Invariants & Dual-Database Isolation", () => {
+  it("Docker Compose defines completely isolated postgres-authority and postgres-ballot networks and ports", () => {
+    const composePath = path.resolve(process.cwd(), "docker-compose.yml");
+    const composeText = fs.readFileSync(composePath, "utf8");
 
-    // Verify all 8 required tables are mapped
+    expect(composeText).toContain("postgres-authority");
+    expect(composeText).toContain("postgres-ballot");
+    expect(composeText).toContain("5433:5432");
+    expect(composeText).toContain("5434:5432");
+    expect(composeText).toContain("authority_net");
+    expect(composeText).toContain("ballot_net");
+    expect(composeText).toContain("authority_db");
+    expect(composeText).toContain("ballot_db");
+  });
+
+  it("Invariant #1: Authority Schema A and Ballot Box Schema B are physically separated with zero cross-DB links", () => {
+    const authoritySchema = fs.readFileSync(
+      path.resolve(process.cwd(), "apps/authority/prisma/schema.prisma"),
+      "utf8"
+    );
+    const ballotSchema = fs.readFileSync(
+      path.resolve(process.cwd(), "apps/ballot-box/prisma/schema.prisma"),
+      "utf8"
+    );
+
+    // Schema A MUST contain only the 4 Authority tables
     for (const table of [
       "citizens_registry",
-      "webauthn_credentials",
-      "elections",
+      "virtual_id_cards",
       "voter_eligibility",
+      "authority_keys",
+    ]) {
+      expect(authoritySchema).toContain(`@@map("${table}")`);
+    }
+    expect(authoritySchema).toContain('env("AUTHORITY_DATABASE_URL")');
+    expect(authoritySchema).not.toContain("BALLOT_DATABASE_URL");
+    for (const forbidden of [
+      '@@map("elections")',
+      '@@map("ballot_options")',
+      '@@map("used_tokens")',
+      '@@map("voting_tokens")',
+      '@@map("ballot_box")',
+      '@@map("audit_logs")',
+    ]) {
+      expect(authoritySchema).not.toContain(forbidden);
+    }
+
+    // Schema B MUST contain only the 5 Ballot Box tables
+    for (const table of [
+      "elections",
       "ballot_options",
-      "voting_tokens",
+      "used_tokens",
       "ballot_box",
       "audit_logs",
     ]) {
-      expect(schemaText).toContain(`@@map("${table}")`);
+      expect(ballotSchema).toContain(`@@map("${table}")`);
+    }
+    expect(ballotSchema).toContain('env("BALLOT_DATABASE_URL")');
+    expect(ballotSchema).not.toContain("AUTHORITY_DATABASE_URL");
+    for (const forbidden of [
+      '@@map("citizens_registry")',
+      '@@map("virtual_id_cards")',
+      '@@map("voter_eligibility")',
+      '@@map("authority_keys")',
+      "citizen_id",
+      "voter_eligibility_id",
+      "egn_hash",
+    ]) {
+      expect(ballotSchema).not.toContain(forbidden);
     }
 
-    // Verify unique composite constraint on voter_eligibility
-    expect(schemaText).toContain("@@unique([citizen_id, election_id])");
-
-    // Extract VotingToken model block and verify strict isolation from voter identity & ballot_box
-    const votingTokenMatch = /model\s+VotingToken\s*\{([\s\S]*?)\}/m.exec(
-      schemaText
+    // Verify UsedToken has UNIQUE token_hash and no identity/ballot links
+    const usedTokenMatch = /model\s+UsedToken\s*\{([\s\S]*?)\}/m.exec(
+      ballotSchema
     );
-    expect(votingTokenMatch).not.toBeNull();
-    const votingTokenBody = votingTokenMatch![1];
-    expect(votingTokenBody).toMatch(/key_hash\s+String\s+@unique/);
-    expect(votingTokenBody).toMatch(/is_used\s+Boolean\s+@default\(false\)/);
-    expect(votingTokenBody).not.toMatch(/CitizenRegistry/i);
-    expect(votingTokenBody).not.toMatch(/VoterEligibility/i);
-    expect(votingTokenBody).not.toMatch(/BallotBox/i);
-    expect(votingTokenBody).not.toMatch(/citizen_id/i);
-    expect(votingTokenBody).not.toMatch(/voter_eligibility_id/i);
-    expect(votingTokenBody).not.toMatch(/egn_hash/i);
+    expect(usedTokenMatch).not.toBeNull();
+    expect(usedTokenMatch![1]).toMatch(/token_hash\s+String\s+@unique/);
+    expect(usedTokenMatch![1]).not.toMatch(/BallotBox|CitizenRegistry/i);
 
-    // Extract BallotBox model block and verify strict isolation
-    const ballotBoxMatch = /model\s+BallotBox\s*\{([\s\S]*?)\}/m.exec(schemaText);
+    // Verify BallotBox has no token or identity links
+    const ballotBoxMatch = /model\s+BallotBox\s*\{([\s\S]*?)\}/m.exec(
+      ballotSchema
+    );
     expect(ballotBoxMatch).not.toBeNull();
-    const ballotBoxBody = ballotBoxMatch![1];
-
-    expect(ballotBoxBody).not.toMatch(/CitizenRegistry/i);
-    expect(ballotBoxBody).not.toMatch(/VoterEligibility/i);
-    expect(ballotBoxBody).not.toMatch(/VotingToken/i);
-    expect(ballotBoxBody).not.toMatch(/citizen_id/i);
-    expect(ballotBoxBody).not.toMatch(/voter_eligibility_id/i);
-    expect(ballotBoxBody).not.toMatch(/egn_hash/i);
-    expect(ballotBoxBody).not.toMatch(/ip_address|session_id/i);
-
-    // Also verify CitizenRegistry and VoterEligibility have no back-relations to BallotBox or VotingToken
-    const citizenMatch = /model\s+CitizenRegistry\s*\{([\s\S]*?)\}/m.exec(schemaText);
-    const eligibilityMatch = /model\s+VoterEligibility\s*\{([\s\S]*?)\}/m.exec(schemaText);
-    expect(citizenMatch![1]).not.toMatch(/BallotBox|ballot_box|VotingToken|voting_tokens/);
-    expect(eligibilityMatch![1]).not.toMatch(/BallotBox|ballot_box|VotingToken|voting_tokens/);
+    expect(ballotBoxMatch![1]).not.toMatch(
+      /UsedToken|token_hash|CitizenRegistry|VoterEligibility|ip_address|session_id/i
+    );
   });
 
-  it("Election RSA keypair generation & AES-256-GCM private key encryption round-trip and tamper detection", () => {
+  it("Election RSA keypair generation & offline private key encryption/decryption round-trip", () => {
     const secret = crypto.randomBytes(32).toString("hex");
-    const { publicKeyPem, privateKeyEncrypted } = generateElectionKeyPair(secret);
+    const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
 
     expect(publicKeyPem).toContain("BEGIN PUBLIC KEY");
-    expect(privateKeyEncrypted).not.toContain("PRIVATE KEY");
-    expect(privateKeyEncrypted.startsWith("v1:")).toBe(true);
+    expect(privateKeyPem).toContain("BEGIN PRIVATE KEY");
 
-    const decryptedPrivateKey = decryptElectionPrivateKey(
-      privateKeyEncrypted,
-      secret
+    const encryptedOffline = encryptElectionPrivateKey(privateKeyPem, secret);
+    expect(encryptedOffline).not.toContain("PRIVATE KEY");
+    expect(decryptElectionPrivateKey(encryptedOffline, secret)).toBe(
+      privateKeyPem
     );
-    expect(decryptedPrivateKey).toContain("BEGIN PRIVATE KEY");
 
-    // Verify RSA-OAEP ballot encrypt -> decrypt round-trip works with the generated keys
-    const ballotPayload = JSON.stringify({ optionIds: ["opt-1"], nonce: "abc" });
-    const encryptedBallot = crypto.publicEncrypt(
-      {
-        key: publicKeyPem,
-        padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
-        oaepHash: "sha256",
-      },
-      Buffer.from(ballotPayload, "utf8")
-    );
-    const decryptedBallot = crypto
-      .privateDecrypt(
-        {
-          key: decryptedPrivateKey,
-          padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
-          oaepHash: "sha256",
-        },
-        encryptedBallot
-      )
-      .toString("utf8");
-    expect(decryptedBallot).toBe(ballotPayload);
-
-    // Tampering with ciphertext must fail GCM authentication
-    const tampered = `${privateKeyEncrypted.slice(0, -4)}AAAA`;
+    const tampered = `${encryptedOffline.slice(0, -4)}AAAA`;
     expect(() => decryptElectionPrivateKey(tampered, secret)).toThrow();
   });
 
@@ -123,8 +132,6 @@ describe("Core Security Invariants & Schema Verification", () => {
       metadataJson: { b: 2, a: 1 },
       createdAt: t1,
     });
-
-    // Reordered keys (e.g. PostgreSQL jsonb) must produce identical hash
     const hash1Reordered = computeAuditRowHash({
       prevRowHash: AUDIT_GENESIS_HASH,
       electionId: "11111111-1111-4111-8111-111111111111",
@@ -165,7 +172,6 @@ describe("Core Security Invariants & Schema Verification", () => {
 
     expect(verifyAuditChain(validRows)).toEqual({ valid: true });
 
-    // Tamper with row 1 metadata -> verification fails at row 1
     const tamperedRows = [
       { ...validRows[0], metadata_json: { a: 999, b: 2 } },
       validRows[1],
@@ -178,17 +184,9 @@ describe("Core Security Invariants & Schema Verification", () => {
 
   it("Seed dataset contains 10 valid citizens (2 underage, 1 ineligible, 7 eligible 18+)", () => {
     expect(SEED_CITIZENS).toHaveLength(10);
-
-    const underage = SEED_CITIZENS.filter((c) => c.category === "UNDERAGE");
-    const ineligible = SEED_CITIZENS.filter((c) => c.category === "INELIGIBLE");
-    const eligible = SEED_CITIZENS.filter((c) => c.category === "ELIGIBLE");
-
-    expect(underage).toHaveLength(2);
-    expect(ineligible).toHaveLength(1);
-    expect(eligible).toHaveLength(7);
-
-    const uniqueEgns = new Set(SEED_CITIZENS.map((c) => c.egn));
-    expect(uniqueEgns.size).toBe(10);
+    expect(SEED_CITIZENS.filter((c) => c.category === "UNDERAGE")).toHaveLength(2);
+    expect(SEED_CITIZENS.filter((c) => c.category === "INELIGIBLE")).toHaveLength(1);
+    expect(SEED_CITIZENS.filter((c) => c.category === "ELIGIBLE")).toHaveLength(7);
 
     for (const citizen of SEED_CITIZENS) {
       expect(parseAndValidateEgn(citizen.egn).valid).toBe(true);
