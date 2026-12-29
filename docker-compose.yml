@@ -19,6 +19,86 @@ services:
       timeout: 5s
       retries: 10
 
+  authority:
+    build:
+      context: .
+      dockerfile: apps/authority/Dockerfile
+      args:
+        NEXT_PUBLIC_BALLOT_BOX_URL: http://localhost:3002
+        NEXT_PUBLIC_RELAY_URL: http://localhost:3001
+    container_name: evoting-authority
+    restart: unless-stopped
+    depends_on:
+      postgres-authority:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      AUTHORITY_DATABASE_URL: "postgresql://authority:authority_pass@postgres-authority:5432/authority_db?schema=public"
+      EGN_HASH_SALT: "${EGN_HASH_SALT:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+      JWT_SECRET: "${JWT_SECRET:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}"
+      INTERNAL_SYNC_SECRET: "${INTERNAL_SYNC_SECRET:-dev-internal-sync-secret-change-in-prod}"
+      SHOW_DEV_OTP: "${SHOW_DEV_OTP:-true}"
+      BALLOT_BOX_URL: "http://host.docker.internal:3002"
+      NEXT_PUBLIC_BALLOT_BOX_URL: "http://localhost:3002"
+      RELAY_URL: "http://host.docker.internal:3001"
+      NEXT_PUBLIC_RELAY_URL: "http://localhost:3001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3000:3000"
+    networks:
+      - authority_net
+
+  relay:
+    build:
+      context: .
+      dockerfile: apps/relay/Dockerfile
+    container_name: evoting-relay
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      RELAY_PORT: "3001"
+      RELAY_NODE_ID: "mix-relay-1"
+      RELAY_BATCH_INTERVAL_MS: "${RELAY_BATCH_INTERVAL_MS:-10000}"
+      BALLOT_BOX_URL: "http://ballot-box:3002"
+      ALLOWED_ORIGIN: "http://localhost:3000"
+    ports:
+      - "3001:3001"
+    networks:
+      - relay_net
+
+  ballot-box:
+    build:
+      context: .
+      dockerfile: apps/ballot-box/Dockerfile
+      args:
+        NEXT_PUBLIC_AUTHORITY_URL: http://localhost:3000
+    container_name: evoting-ballot-box
+    restart: unless-stopped
+    depends_on:
+      postgres-ballot:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3002"
+      HOSTNAME: "0.0.0.0"
+      BALLOT_DATABASE_URL: "postgresql://ballot:ballot_pass@postgres-ballot:5432/ballot_db?schema=public"
+      AUTHORITY_URL: "http://host.docker.internal:3000"
+      NEXT_PUBLIC_AUTHORITY_URL: "http://localhost:3000"
+      ALLOWED_ORIGIN: "http://localhost:3000"
+      INTERNAL_SYNC_SECRET: "${INTERNAL_SYNC_SECRET:-dev-internal-sync-secret-change-in-prod}"
+      ALLOW_TEST_DECREE_SIGNER: "${ALLOW_TEST_DECREE_SIGNER:-true}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin1234}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3002:3002"
+    networks:
+      - relay_net
+      - ballot_net
+
   postgres-ballot:
     image: postgres:16-alpine
     container_name: postgres-ballot
@@ -41,6 +121,8 @@ services:
 
 networks:
   authority_net:
+    driver: bridge
+  relay_net:
     driver: bridge
   ballot_net:
     driver: bridge

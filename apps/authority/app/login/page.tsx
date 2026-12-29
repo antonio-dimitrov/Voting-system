@@ -23,16 +23,13 @@ export default function LoginPage() {
     null
   );
   const [mode, setMode] = useState<AuthMode>("PIN1");
+  const [isCardLocked, setIsCardLocked] = useState(false);
 
-  // PIN1 login inputs
   const [pin1, setPin1] = useState("");
-
-  // PUK unlock inputs
   const [puk, setPuk] = useState("");
   const [newPin1, setNewPin1] = useState("");
   const [newPin2, setNewPin2] = useState("");
 
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -40,8 +37,12 @@ export default function LoginPage() {
   useEffect(() => {
     const cards = loadStoredCards();
     setStoredCards(cards);
-    if (cards.length === 1) {
+    if (cards.length >= 1) {
       setSelectedCard(cards[0]);
+    }
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("locked") === "1") {
+      setIsCardLocked(true);
     }
   }, []);
 
@@ -53,6 +54,7 @@ export default function LoginPage() {
     setNewPin2("");
     setErrorMessage(null);
     setSuccessMessage(null);
+    setIsCardLocked(false);
     setMode("PIN1");
   }
 
@@ -61,6 +63,8 @@ export default function LoginPage() {
     setStoredCards(nextCards);
     if (selectedCard?.cardNumber === cardNumber) {
       setSelectedCard(nextCards[0] ?? null);
+      setIsCardLocked(false);
+      setMode("PIN1");
     }
   }
 
@@ -69,9 +73,7 @@ export default function LoginPage() {
     setSuccessMessage(null);
 
     const file = e.target.files?.[0];
-    if (!file) {
-      return;
-    }
+    if (!file) return;
 
     try {
       const text = await file.text();
@@ -79,15 +81,13 @@ export default function LoginPage() {
       const updated = saveStoredCard(parsed);
       setStoredCards(updated);
       setSelectedCard(parsed);
+      setIsCardLocked(false);
       setMode("PIN1");
-      setSuccessMessage(
-        `Loaded Virtual ID Card ${parsed.cardNumber} (${parsed.holderName}).`
-      );
     } catch (err) {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "Unable to read the selected .eid Virtual ID Card file."
+          : "Unable to read the selected .eid file."
       );
     } finally {
       if (fileInputRef.current) {
@@ -99,13 +99,13 @@ export default function LoginPage() {
   async function handlePin1Login(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedCard) {
-      setErrorMessage("Please tap a stored Virtual ID Card or import a .eid file.");
+      setErrorMessage("Tap a saved card or choose an .eid file first.");
       return;
     }
 
     const cleanedPin1 = pin1.replace(/\D/g, "");
     if (cleanedPin1.length !== 4) {
-      setErrorMessage("Please enter your 4-digit PIN1.");
+      setErrorMessage("Enter your 4-digit PIN1.");
       return;
     }
 
@@ -114,7 +114,6 @@ export default function LoginPage() {
     setIsLoading(true);
 
     try {
-      setStatusMessage("Requesting authentication challenge from server...");
       const challengeRes = await fetch("/api/auth/login/challenge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -133,10 +132,10 @@ export default function LoginPage() {
 
       if (challengeRes.status === 423 || challengeData.locked) {
         setPin1("");
+        setIsCardLocked(true);
         setMode("PUK_UNLOCK");
         setErrorMessage(
-          challengeData.error ??
-            "This Virtual ID Card is locked. Enter your 8-digit PUK to unlock it."
+          challengeData.error ?? "This card is locked. Unlock it with your PUK."
         );
         return;
       }
@@ -146,21 +145,15 @@ export default function LoginPage() {
         !challengeData.challengeToken ||
         !challengeData.challenge
       ) {
-        setErrorMessage(
-          challengeData.error ?? "Unable to initialize Smart Card login."
-        );
+        setErrorMessage(challengeData.error ?? "Unable to start sign in.");
         return;
       }
 
-      setStatusMessage(
-        "Signing challenge locally with your Virtual ID Card ECDSA auth key..."
-      );
       const signature = await signChallengeWithCardKey(
         selectedCard.authPrivateKey,
         challengeData.challenge
       );
 
-      setStatusMessage("Verifying ECDSA auth signature and PIN1...");
       const verifyRes = await fetch("/api/auth/login/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -176,26 +169,23 @@ export default function LoginPage() {
       const verifyData = (await verifyRes.json()) as {
         authenticated?: boolean;
         locked?: boolean;
-        remainingAttempts?: number;
         error?: string;
       };
 
-      // Clear PIN1 immediately from client memory
       setPin1("");
 
       if (verifyRes.status === 423 || verifyData.locked) {
+        setIsCardLocked(true);
         setMode("PUK_UNLOCK");
         setErrorMessage(
           verifyData.error ??
-            "Virtual ID Card locked after 3 failed PIN1 attempts. Enter your 8-digit PUK to unlock."
+            "This card is locked after 3 failed attempts. Unlock it with your PUK."
         );
         return;
       }
 
       if (!verifyRes.ok || !verifyData.authenticated) {
-        setErrorMessage(
-          verifyData.error ?? "Virtual ID Card authentication failed."
-        );
+        setErrorMessage(verifyData.error ?? "Incorrect PIN1. Try again.");
         return;
       }
 
@@ -205,18 +195,17 @@ export default function LoginPage() {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "Authentication could not be completed. Please try again."
+          : "Unable to sign in right now. Try again."
       );
     } finally {
       setIsLoading(false);
-      setStatusMessage(null);
     }
   }
 
   async function handlePukUnlock(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedCard) {
-      setErrorMessage("Please tap or import the locked Virtual ID Card first.");
+      setErrorMessage("Tap or choose the locked card first.");
       return;
     }
 
@@ -225,15 +214,15 @@ export default function LoginPage() {
     const cleanedNewPin2 = newPin2.replace(/\D/g, "");
 
     if (cleanedPuk.length !== 8) {
-      setErrorMessage("Please enter your 8-digit PUK code.");
+      setErrorMessage("Enter your 8-digit PUK.");
       return;
     }
     if (cleanedNewPin1.length !== 4) {
-      setErrorMessage("New PIN1 must be exactly 4 digits.");
+      setErrorMessage("New PIN1 must be 4 digits.");
       return;
     }
     if (cleanedNewPin2.length !== 5) {
-      setErrorMessage("New PIN2 must be exactly 5 digits.");
+      setErrorMessage("New PIN2 must be 5 digits.");
       return;
     }
 
@@ -242,7 +231,6 @@ export default function LoginPage() {
     setIsLoading(true);
 
     try {
-      setStatusMessage("Requesting PUK unlock challenge...");
       const challengeRes = await fetch("/api/auth/login/challenge", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -263,19 +251,15 @@ export default function LoginPage() {
         !challengeData.challengeToken ||
         !challengeData.challenge
       ) {
-        setErrorMessage(
-          challengeData.error ?? "Unable to initialize PUK unlock."
-        );
+        setErrorMessage(challengeData.error ?? "Unable to start card unlock.");
         return;
       }
 
-      setStatusMessage("Signing unlock proof with your Virtual ID Card...");
       const signature = await signChallengeWithCardKey(
         selectedCard.authPrivateKey,
         challengeData.challenge
       );
 
-      setStatusMessage("Verifying 8-digit PUK and setting new PIN1 & PIN2...");
       const unlockRes = await fetch("/api/auth/card/unlock", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -300,59 +284,55 @@ export default function LoginPage() {
       setNewPin2("");
 
       if (!unlockRes.ok || !unlockData.unlocked) {
-        setErrorMessage(unlockData.error ?? "PUK unlock failed.");
+        setErrorMessage(unlockData.error ?? "Unable to unlock card.");
         return;
       }
 
+      setIsCardLocked(false);
       setMode("PIN1");
-      setSuccessMessage(
-        unlockData.message ??
-          "Card unlocked! Sign in below with your new 4-digit PIN1."
-      );
+      setSuccessMessage("Card unlocked. Sign in with your new PIN1.");
     } catch (err) {
       setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : "Network or cryptographic error while unlocking card."
+        err instanceof Error ? err.message : "Unable to unlock card."
       );
     } finally {
       setIsLoading(false);
-      setStatusMessage(null);
     }
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-12">
-      <div className="mb-6">
+    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 py-12">
+      <div className="mb-6 flex items-center justify-between">
         <Link
           href="/"
-          className="text-sm font-medium text-slate-600 transition hover:text-slate-900"
+          className="text-sm font-medium text-[#5B6472] transition hover:text-[#111827]"
         >
-          ← Back to Home
+          Back
+        </Link>
+        <Link
+          href="/enroll"
+          className="text-sm font-medium text-[#5B6472] transition hover:text-[#1D3E6A]"
+        >
+          Enroll Card
         </Link>
       </div>
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-widest text-sky-700">
-          Simulated Estonian Smart Card Authentication
-        </p>
-        <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-          Tap Virtual ID Card &amp; Enter PIN1
+      <div className="rounded-2xl border border-[#E2E7EE] bg-white p-8">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#111827]">
+          Sign In
         </h1>
-        <p className="mt-2 text-sm text-slate-600">
-          Select a Virtual ID Card stored in this browser or import your{" "}
-          <span className="font-mono">.eid</span> card file, then authenticate
-          with your 4-digit PIN1 to begin a 15-minute voting session.
+        <p className="mt-1.5 text-sm text-[#5B6472]">
+          Tap your Virtual ID Card and enter PIN1.
         </p>
 
-        {/* Step 1: Tap / Load Virtual ID Card */}
+        {/* 1. Prominent Tap Virtual ID Card Area */}
         <section className="mt-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900">
-              1. Tap / Load Virtual ID Card
-            </h2>
-            <label className="cursor-pointer rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100">
-              Import .eid File
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-medium text-[#111827]">
+              Virtual ID Card
+            </span>
+            <label className="cursor-pointer rounded-md border border-[#E2E7EE] bg-white px-2.5 py-1 text-xs font-medium text-[#1D3E6A] transition hover:bg-[#EDF2F8] hover:border-[#C7D6EA]">
+              Choose .eid File
               <input
                 ref={fileInputRef}
                 type="file"
@@ -364,65 +344,81 @@ export default function LoginPage() {
           </div>
 
           {storedCards.length === 0 ? (
-            <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center">
-              <p className="text-sm font-medium text-slate-700">
-                No Virtual ID Card detected in this browser.
-              </p>
-              <p className="mt-1 text-xs text-slate-500">
-                Import a downloaded <span className="font-mono">.eid</span> card
-                file above, or{" "}
-                <Link
-                  href="/enroll"
-                  className="font-semibold text-emerald-700 hover:underline"
-                >
-                  issue a new Virtual ID Card
-                </Link>
-                .
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="mt-3 flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#C7D6EA] bg-[#EDF2F8]/60 px-5 py-8 text-center transition hover:bg-[#EDF2F8]"
+            >
+              <svg
+                className="h-7 w-7 text-[#1D3E6A]"
+                fill="none"
+                viewBox="0 0 24 24"
+                strokeWidth={1.6}
+                stroke="currentColor"
+                aria-hidden="true"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <path strokeLinecap="round" d="M7 10h4M7 14h6" />
+              </svg>
+              <span className="mt-2.5 text-sm font-medium text-[#111827]">
+                Tap Virtual ID Card
+              </span>
+              <span className="mt-0.5 text-xs text-[#5B6472]">
+                Choose your .eid file from this device
+              </span>
+            </button>
           ) : (
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div className="mt-3 space-y-2.5">
               {storedCards.map((card) => {
                 const isActive = selectedCard?.cardNumber === card.cardNumber;
                 return (
                   <div
                     key={card.cardNumber}
-                    className={`relative rounded-xl border p-4 transition ${
+                    className={`rounded-xl border p-4 transition ${
                       isActive
-                        ? "border-sky-600 bg-sky-50/70 ring-2 ring-sky-600/20"
-                        : "border-slate-200 bg-white hover:border-slate-300"
+                        ? "border-[#1D3E6A] bg-[#EDF2F8]"
+                        : "border-[#E2E7EE] bg-white hover:border-[#C7D6EA]"
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => handleSelectCard(card)}
-                      className="w-full text-left"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-300">
-                          {card.cardNumber}
-                        </span>
-                        {isActive && (
-                          <span className="text-[11px] font-bold text-sky-700">
-                            Tapped ✓
+                    <div className="flex items-start justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectCard(card)}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-semibold tabular-nums text-[#111827]">
+                            {card.cardNumber}
                           </span>
-                        )}
-                      </div>
-                      <p className="mt-2 truncate text-sm font-semibold text-slate-900">
-                        {card.holderName}
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-slate-500">
-                        ECDSA P-256 Auth &amp; Sign Card
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveCard(card.cardNumber)}
-                      title="Remove card from this browser"
-                      className="mt-2 text-[11px] font-medium text-slate-400 hover:text-red-600"
-                    >
-                      Remove from browser
-                    </button>
+                          {isActive && (
+                            <span className="rounded-full bg-[#1D3E6A] px-2 py-0.5 text-[11px] font-medium text-white">
+                              Ready
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 truncate text-sm text-[#5B6472]">
+                          {card.holderName}
+                        </p>
+                      </button>
+
+                      {!isActive ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectCard(card)}
+                          className="shrink-0 rounded-md border border-[#E2E7EE] bg-white px-2.5 py-1 text-xs font-medium text-[#1D3E6A] transition hover:bg-[#F6F7F9]"
+                        >
+                          Tap Card
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCard(card.cardNumber)}
+                          className="shrink-0 text-xs text-[#5B6472] transition hover:text-[#B42318]"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -433,49 +429,42 @@ export default function LoginPage() {
         {errorMessage && (
           <div
             role="alert"
-            className="mt-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+            className="mt-5 rounded-lg border border-[#F5C6C2] bg-[#FEF3F2] px-4 py-3 text-sm text-[#B42318]"
           >
             {errorMessage}
           </div>
         )}
 
         {successMessage && (
-          <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <div className="mt-5 rounded-lg border border-[#BBE0CE] bg-[#ECF6F1] px-4 py-3 text-sm text-[#1E6B4B]">
             {successMessage}
           </div>
         )}
 
-        {statusMessage && (
-          <div className="mt-5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
-            {statusMessage}
-          </div>
-        )}
-
-        {/* Step 2A: PIN1 Login Form */}
-        {selectedCard && mode === "PIN1" && (
-          <form onSubmit={handlePin1Login} className="mt-6 space-y-4 border-t border-slate-100 pt-5">
+        {/* 2. PIN1 Sign In */}
+        {mode === "PIN1" && (
+          <form onSubmit={handlePin1Login} className="mt-6 space-y-5">
             <div>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="login-pin1"
-                  className="block text-sm font-semibold text-slate-800"
+                  className="block text-sm font-medium text-[#111827]"
                 >
-                  2. Enter 4-Digit PIN1 for{" "}
-                  <span className="font-mono text-sky-800">
-                    {selectedCard.cardNumber}
-                  </span>
+                  PIN1
                 </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("PUK_UNLOCK");
-                    setErrorMessage(null);
-                    setSuccessMessage(null);
-                  }}
-                  className="text-xs font-medium text-amber-700 hover:underline"
-                >
-                  Unlock Card with PUK
-                </button>
+                {isCardLocked && selectedCard && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode("PUK_UNLOCK");
+                      setErrorMessage(null);
+                      setSuccessMessage(null);
+                    }}
+                    className="text-xs font-medium text-[#B42318] underline underline-offset-2 hover:opacity-80"
+                  >
+                    Unlock with PUK
+                  </button>
+                )}
               </div>
               <input
                 id="login-pin1"
@@ -487,65 +476,48 @@ export default function LoginPage() {
                 onChange={(e) =>
                   setPin1(e.target.value.replace(/\D/g, "").slice(0, 4))
                 }
-                placeholder="••••"
+                placeholder="4 digits"
                 required
-                className="mt-1.5 block w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-xl tracking-[0.5em] text-slate-900 outline-none transition focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20"
+                disabled={!selectedCard || isLoading}
+                className="mt-2 block w-full rounded-lg border border-[#E2E7EE] bg-white px-4 py-3 font-mono text-lg tracking-[0.4em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15 disabled:bg-[#F6F7F9] disabled:text-[#9CA3AF]"
               />
-              <p className="mt-1.5 text-xs text-slate-500">
-                3 consecutive wrong PIN1 attempts lock the Virtual ID Card and
-                require your 8-digit PUK to unlock.
-              </p>
             </div>
 
             <button
               type="submit"
-              disabled={isLoading || pin1.length !== 4}
-              className="w-full rounded-xl bg-sky-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-60"
+              disabled={!selectedCard || isLoading || pin1.length !== 4}
+              className="w-full rounded-lg bg-[#1D3E6A] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {isLoading
-                ? "Verifying Card & PIN1..."
-                : "Sign In with Virtual ID Card"}
+              {isLoading ? "Signing in..." : "Sign In"}
             </button>
           </form>
         )}
 
-        {/* Step 2B: PUK Unlock Form */}
+        {/* 3. PUK Unlock (shown when locked) */}
         {selectedCard && mode === "PUK_UNLOCK" && (
-          <form
-            onSubmit={handlePukUnlock}
-            className="mt-6 space-y-4 rounded-xl border border-amber-200 bg-amber-50/70 p-5"
-          >
+          <form onSubmit={handlePukUnlock} className="mt-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-bold text-amber-950">
-                  Unlock Virtual ID Card with PUK
-                </h2>
-                <p className="mt-0.5 text-xs text-amber-900">
-                  Card{" "}
-                  <span className="font-mono font-semibold">
-                    {selectedCard.cardNumber}
-                  </span>{" "}
-                  — enter your 8-digit PUK and choose new PIN1 and PIN2 codes.
-                </p>
-              </div>
+              <h2 className="text-sm font-semibold text-[#111827]">
+                Unlock with PUK
+              </h2>
               <button
                 type="button"
                 onClick={() => {
                   setMode("PIN1");
                   setErrorMessage(null);
                 }}
-                className="text-xs font-semibold text-slate-600 hover:text-slate-900"
+                className="text-xs font-medium text-[#5B6472] hover:text-[#111827]"
               >
-                Back to PIN1
+                Back to Sign In
               </button>
             </div>
 
             <div>
               <label
                 htmlFor="unlock-puk"
-                className="block text-xs font-semibold text-slate-800"
+                className="block text-sm font-medium text-[#111827]"
               >
-                8-Digit PUK Code
+                PUK
               </label>
               <input
                 id="unlock-puk"
@@ -557,19 +529,19 @@ export default function LoginPage() {
                 onChange={(e) =>
                   setPuk(e.target.value.replace(/\D/g, "").slice(0, 8))
                 }
-                placeholder="••••••••"
+                placeholder="8 digits"
                 required
-                className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-base tracking-[0.35em] text-slate-900 outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
+                className="mt-1.5 block w-full rounded-lg border border-[#E2E7EE] bg-white px-4 py-2.5 font-mono text-base tracking-[0.25em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
               />
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label
                   htmlFor="unlock-new-pin1"
-                  className="block text-xs font-semibold text-slate-800"
+                  className="block text-sm font-medium text-[#111827]"
                 >
-                  New 4-Digit PIN1 (Login)
+                  New PIN1
                 </label>
                 <input
                   id="unlock-new-pin1"
@@ -581,18 +553,18 @@ export default function LoginPage() {
                   onChange={(e) =>
                     setNewPin1(e.target.value.replace(/\D/g, "").slice(0, 4))
                   }
-                  placeholder="••••"
+                  placeholder="4 digits"
                   required
-                  className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-base tracking-[0.4em] text-slate-900 outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
+                  className="mt-1.5 block w-full rounded-lg border border-[#E2E7EE] bg-white px-3 py-2.5 font-mono text-base tracking-[0.3em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="unlock-new-pin2"
-                  className="block text-xs font-semibold text-slate-800"
+                  className="block text-sm font-medium text-[#111827]"
                 >
-                  New 5-Digit PIN2 (Ballot Sign)
+                  New PIN2
                 </label>
                 <input
                   id="unlock-new-pin2"
@@ -604,9 +576,9 @@ export default function LoginPage() {
                   onChange={(e) =>
                     setNewPin2(e.target.value.replace(/\D/g, "").slice(0, 5))
                   }
-                  placeholder="•••••"
+                  placeholder="5 digits"
                   required
-                  className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-base tracking-[0.35em] text-slate-900 outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
+                  className="mt-1.5 block w-full rounded-lg border border-[#E2E7EE] bg-white px-3 py-2.5 font-mono text-base tracking-[0.3em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
                 />
               </div>
             </div>
@@ -619,22 +591,22 @@ export default function LoginPage() {
                 newPin1.length !== 4 ||
                 newPin2.length !== 5
               }
-              className="w-full rounded-xl bg-amber-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
+              className="w-full rounded-lg bg-[#1D3E6A] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {isLoading ? "Unlocking Card..." : "Unlock Card & Save New PINs"}
+              {isLoading ? "Unlocking..." : "Unlock Card"}
             </button>
           </form>
         )}
 
-        <div className="mt-6 border-t border-slate-100 pt-5 text-center text-sm text-slate-600">
-          Need a Virtual ID Card?{" "}
+        <p className="mt-6 text-center text-sm text-[#5B6472]">
+          Need a card?{" "}
           <Link
             href="/enroll"
-            className="font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
+            className="font-medium text-[#1D3E6A] hover:underline"
           >
-            Issue Virtual ID Card
+            Enroll
           </Link>
-        </div>
+        </p>
       </div>
     </main>
   );

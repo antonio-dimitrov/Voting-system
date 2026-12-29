@@ -7,8 +7,8 @@ import {
 import { LogoutButton } from "@/components/LogoutButton";
 import {
   fetchPublicElectionById,
-  getBallotBoxBaseUrl,
-  getRelayBaseUrl,
+  getPublicBallotBoxBaseUrl,
+  getPublicRelayBaseUrl,
 } from "@/lib/ballot-box-client";
 import { prisma } from "@/lib/prisma";
 import { requireVoterSession } from "@/lib/session";
@@ -21,6 +21,7 @@ export default async function ElectionBallotPage(context: {
 }) {
   const session = await requireVoterSession();
   const { electionId } = await context.params;
+  const ballotBoxUrl = getPublicBallotBoxBaseUrl();
 
   if (!isValidUuid(electionId)) {
     notFound();
@@ -30,7 +31,6 @@ export default async function ElectionBallotPage(context: {
     prisma.citizenRegistry.findUnique({
       where: { id: session.citizen_id },
       select: {
-        full_name: true,
         virtual_id_card: {
           select: {
             card_number: true,
@@ -50,7 +50,6 @@ export default async function ElectionBallotPage(context: {
       select: {
         is_eligible: true,
         has_voted: true,
-        voted_at: true,
       },
     }),
   ]);
@@ -72,35 +71,38 @@ export default async function ElectionBallotPage(context: {
   };
 
   return (
-    <main className="mx-auto max-w-3xl px-6 py-12">
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-6">
-        <div>
+    <div className="min-h-screen">
+      <header className="border-b border-[#E2E7EE] bg-white">
+        <div className="mx-auto flex max-w-2xl items-center justify-between gap-4 px-6 py-4">
           <Link
             href="/vote"
-            className="text-xs font-semibold text-slate-600 transition hover:text-slate-900"
+            className="text-sm font-medium text-[#5B6472] transition hover:text-[#111827]"
           >
-            ← Back to Election Roll
+            Back
           </Link>
-          <h1 className="mt-2 text-2xl font-bold text-slate-900">
-            {election.title}
-          </h1>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Voter: {citizen?.full_name ?? "Verified Voter"} • Election Date:{" "}
-            {ballotView.electionDate}
-          </p>
+          <nav className="flex items-center gap-4">
+            <a
+              href={`${ballotBoxUrl}/results`}
+              className="text-sm font-medium text-[#5B6472] transition hover:text-[#1D3E6A]"
+            >
+              Results
+            </a>
+            <LogoutButton className="text-sm font-medium text-[#5B6472] transition hover:text-[#111827] disabled:opacity-60" />
+          </nav>
         </div>
-        <LogoutButton />
-      </div>
+      </header>
 
-      <ElectionBallotClient
-        election={ballotView}
-        ballotBoxUrl={getBallotBoxBaseUrl()}
-        relayUrl={getRelayBaseUrl()}
-        isEligible={Boolean(eligibility?.is_eligible)}
-        initialHasVoted={Boolean(eligibility?.has_voted)}
-        expectedCardNumber={citizen?.virtual_id_card?.card_number ?? null}
-        initialCardLocked={Boolean(citizen?.virtual_id_card?.is_locked)}
-      />
-    </main>
+      <main className="mx-auto max-w-2xl px-6 py-10">
+        <ElectionBallotClient
+          election={ballotView}
+          ballotBoxUrl={ballotBoxUrl}
+          relayUrl={getPublicRelayBaseUrl()}
+          isEligible={Boolean(eligibility?.is_eligible)}
+          initialHasVoted={Boolean(eligibility?.has_voted)}
+          expectedCardNumber={citizen?.virtual_id_card?.card_number ?? null}
+          initialCardLocked={Boolean(citizen?.virtual_id_card?.is_locked)}
+        />
+      </main>
+    </div>
   );
 }

@@ -1,10 +1,22 @@
 import type { Metadata } from "next";
+import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
+const plusJakartaSans = Plus_Jakarta_Sans({
+  subsets: ["latin"],
+  variable: "--font-sans",
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  variable: "--font-mono",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "Republic of Bulgaria — Voter Authority & Identity Service",
-  description:
-    "Zero-trust Voter Authority service for Bulgarian Virtual eID authentication and RFC 9474 blind ballot signing.",
+  title: "National Voting Portal",
+  description: "Sign in with your Virtual ID Card and cast your vote securely.",
 };
 
 export default function RootLayout({
@@ -13,7 +25,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html
+      lang="en"
+      className={`${plusJakartaSans.variable} ${jetbrainsMono.variable}`}
+    >
       <body className="min-h-screen antialiased">{children}</body>
     </html>
   );

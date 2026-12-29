@@ -36,10 +36,10 @@ export function LogoutButton({
       disabled={loading}
       className={
         className ||
-        "inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+        "inline-flex items-center justify-center rounded-lg border border-[#E2E7EE] bg-white px-3.5 py-2 text-sm font-medium text-[#111827] transition hover:bg-[#EDF2F8] hover:border-[#C7D6EA] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-60"
       }
     >
-      {loading ? "Signing out..." : "Log Out"}
+      {loading ? "Signing out..." : "Sign Out"}
     </button>
   );
 }

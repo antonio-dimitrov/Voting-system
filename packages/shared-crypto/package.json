@@ -12,7 +12,8 @@
     "./base64": "./src/base64.ts"
   },
   "dependencies": {
-    "@cloudflare/blindrsa-ts": "^0.3.2"
+    "@cloudflare/blindrsa-ts": "^0.3.2",
+    "shamir-secret-sharing": "^0.0.4"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   base64ToUint8Array,
@@ -41,18 +41,6 @@ export interface ElectionBallotView {
   isWithinWindow: boolean;
   publicKeyPem: string;
   ballotOptions: BallotOptionView[];
-}
-
-/**
- * Ephemeral in-memory confirmation state ONLY.
- * Core Security Invariant #4: NEVER persist candidate selection in localStorage,
- * sessionStorage, cookies, or the database.
- */
-interface EphemeralVoteConfirmation {
-  optionNumber: number;
-  optionTitle: string;
-  optionSubtitle: string | null;
-  receiptHash: string;
 }
 
 interface PendingUnblindedToken {
@@ -110,6 +98,13 @@ function clearPendingToken(electionId: string): void {
   }
 }
 
+const VOTE_TYPE_LABELS: Record<string, string> = {
+  PRESIDENTIAL: "Presidential",
+  PARLIAMENTARY: "Parliamentary",
+  REFERENDUM: "Referendum",
+  LOCAL: "Local",
+};
+
 interface ElectionBallotClientProps {
   election: ElectionBallotView;
   ballotBoxUrl: string;
@@ -140,12 +135,19 @@ export function ElectionBallotClient({
 
   const [pendingToken, setPendingToken] =
     useState<PendingUnblindedToken | null>(null);
-  const [confirmation, setConfirmation] =
-    useState<EphemeralVoteConfirmation | null>(null);
+  const [acceptedReceiptHash, setAcceptedReceiptHash] = useState<string | null>(
+    null
+  );
+  const [showReceipt, setShowReceipt] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [statusStep, setStatusStep] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
+
+  const sortedOptions = useMemo(() => {
+    const regular = election.ballotOptions.filter((o) => !o.isNoneOfAbove);
+    const noneOptions = election.ballotOptions.filter((o) => o.isNoneOfAbove);
+    return [...regular, ...noneOptions];
+  }, [election.ballotOptions]);
 
   useEffect(() => {
     if (expectedCardNumber) {
@@ -157,12 +159,14 @@ export function ElectionBallotClient({
     }
   }, [election.id, expectedCardNumber]);
 
-  const selectedOption = election.ballotOptions.find(
+  const selectedOption = sortedOptions.find(
     (opt) => opt.id === selectedOptionId
   );
 
   const isOpenForVoting =
     election.status === "ACTIVE" && election.isWithinWindow;
+
+  const resultsUrl = `${ballotBoxUrl.replace(/\/+$/, "")}/results`;
 
   function clearTokenState() {
     clearPendingToken(election.id);
@@ -173,7 +177,7 @@ export function ElectionBallotClient({
     try {
       await navigator.clipboard.writeText(receiptHash);
       setCopiedReceipt(true);
-      window.setTimeout(() => setCopiedReceipt(false), 2500);
+      window.setTimeout(() => setCopiedReceipt(false), 2000);
     } catch {
       // Clipboard API may be blocked in non-secure contexts
     }
@@ -191,7 +195,7 @@ export function ElectionBallotClient({
       const parsed = parseEidCardFile(text);
       if (expectedCardNumber && parsed.cardNumber !== expectedCardNumber) {
         setErrorMessage(
-          `Loaded card ${parsed.cardNumber} does not match your active card ${expectedCardNumber}.`
+          `This file does not match your signed-in card (${expectedCardNumber}).`
         );
         return;
       }
@@ -201,7 +205,7 @@ export function ElectionBallotClient({
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "Unable to parse the selected .eid Virtual ID Card file."
+          : "Unable to read the selected .eid file."
       );
     } finally {
       if (fileInputRef.current) {
@@ -213,7 +217,7 @@ export function ElectionBallotClient({
   async function handleSignAndCast(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedOption) {
-      setErrorMessage("Please select a ballot option before signing.");
+      setErrorMessage("Select an option before continuing.");
       return;
     }
 
@@ -226,19 +230,16 @@ export function ElectionBallotClient({
       if (!unblindedToken) {
         if (!activeCard) {
           throw new Error(
-            "Your Virtual ID Card was not found in this browser. Import your .eid file below to sign with PIN2."
+            "Choose your .eid file to confirm this vote with PIN2."
           );
         }
 
         const cleanedPin2 = pin2.replace(/\D/g, "");
         if (cleanedPin2.length !== 5) {
-          throw new Error("Please enter your 5-digit PIN2 to sign your ballot.");
+          throw new Error("Enter your 5-digit PIN2.");
         }
 
-        // Step 1: Fetch Authority's Blind RSA public key & generate/blind random 32-byte token
-        setStatusStep(
-          "Step 1/5: Fetching Authority Blind RSA key & blinding random 32-byte token locally..."
-        );
+        // Step 1: Fetch Authority Blind RSA public key & blind random 32-byte token locally
         const blindKeyRes = await fetch("/api/blind-public-key", {
           method: "GET",
           credentials: "omit",
@@ -250,8 +251,7 @@ export function ElectionBallotClient({
         };
         if (!blindKeyRes.ok || !blindKeyData.publicKeyPem) {
           throw new Error(
-            blindKeyData.error ??
-              "Unable to fetch the Authority Blind RSA public key."
+            blindKeyData.error ?? "Unable to prepare your vote right now."
           );
         }
 
@@ -262,9 +262,6 @@ export function ElectionBallotClient({
           await prepareAndBlindToken(authorityPublicKey);
 
         // Request ECDSA signing challenge & sign with Virtual ID Card
-        setStatusStep(
-          "Step 2/5: Requesting signing challenge & signing with Virtual ID Card..."
-        );
         const challengeRes = await fetch(
           `/api/elections/${election.id}/sign-challenge`,
           {
@@ -285,14 +282,13 @@ export function ElectionBallotClient({
           setCardLocked(true);
           setPin2("");
           throw new Error(
-            challengeData.error ??
-              "Your Virtual ID Card is locked. Unlock it with your 8-digit PUK on the Login page."
+            "Your card is locked. Unlock it with your PUK on the sign-in page."
           );
         }
 
         if (!challengeRes.ok) {
           throw new Error(
-            challengeData.error ?? "Unable to issue a ballot signing challenge."
+            challengeData.error ?? "Unable to verify your eligibility."
           );
         }
 
@@ -304,7 +300,7 @@ export function ElectionBallotClient({
         }
 
         if (!challengeData.challengeToken || !challengeData.challenge) {
-          throw new Error("Authority did not return a signing challenge.");
+          throw new Error("Unable to verify your card. Try again.");
         }
 
         const cardSignature = await signChallengeWithCardKey(
@@ -312,10 +308,7 @@ export function ElectionBallotClient({
           challengeData.challenge
         );
 
-        // Step 2 & 3: Send blindedMsg + PIN2 + cardSignature to Authority blind-sign
-        setStatusStep(
-          "Step 3/5: Authority verifying PIN2 & blind-signing token (cannot see preparedMsg)..."
-        );
+        // Authority verifies PIN2 & blind-signs token without seeing preparedMsg
         const blindSignRes = await fetch(
           `/api/elections/${election.id}/blind-sign`,
           {
@@ -338,21 +331,17 @@ export function ElectionBallotClient({
           error?: string;
         };
 
-        // Always clear PIN2 immediately after submission
         setPin2("");
 
         if (blindSignRes.status === 423 || blindSignData.locked) {
           setCardLocked(true);
           throw new Error(
-            blindSignData.error ??
-              "Virtual ID Card locked after 3 failed PIN2 attempts. Unlock it with your 8-digit PUK on the Login page."
+            "Your card is locked after 3 failed attempts. Unlock it with your PUK on the sign-in page."
           );
         }
 
         if (!blindSignRes.ok) {
-          throw new Error(
-            blindSignData.error ?? "PIN2 blind signature request failed."
-          );
+          throw new Error(blindSignData.error ?? "Incorrect PIN2. Try again.");
         }
 
         if (blindSignData.alreadyClaimed) {
@@ -362,13 +351,10 @@ export function ElectionBallotClient({
         }
 
         if (!blindSignData.blindSig) {
-          throw new Error("Authority did not return a blind signature.");
+          throw new Error("Unable to authorize your vote. Try again.");
         }
 
-        // Step 4: Unblind locally via finalize()
-        setStatusStep(
-          "Step 4/5: Unblinding RFC 9474 signature & encrypting ballot locally..."
-        );
+        // Unblind locally via finalize()
         const blindSigBytes = base64ToUint8Array(blindSignData.blindSig);
         const signatureBytes = await finalizeBlindSignature(
           authorityPublicKey,
@@ -385,11 +371,7 @@ export function ElectionBallotClient({
         writePendingToken(election.id, unblindedToken);
       }
 
-      // Step 5: Encrypt {"optionId", "nonce"} locally with election RSA-OAEP public key
-      // and compute receiptHash = SHA-256(encryptedVote) locally.
-      setStatusStep(
-        "Step 5/5: Encrypting ballot with RSA-OAEP & sending anonymously to Stateless Mix-Relay (no cookies)..."
-      );
+      // Encrypt vote locally with election RSA-OAEP public key & compute receiptHash
       const trimmedBallotBoxUrl = ballotBoxUrl.replace(/\/+$/, "");
       const trimmedRelayUrl = relayUrl.replace(/\/+$/, "");
 
@@ -421,7 +403,7 @@ export function ElectionBallotClient({
       );
       const receiptHash = await computeReceiptHash(encryptedVote);
 
-      // Zero-cookie cross-origin cast through the Stateless Mix-Relay (port 3001)
+      // Zero-cookie cross-origin cast through the Stateless Mix-Relay
       const castRes = await fetch(`${trimmedRelayUrl}/relay/cast`, {
         method: "POST",
         credentials: "omit",
@@ -448,18 +430,13 @@ export function ElectionBallotClient({
           clearTokenState();
         }
         throw new Error(
-          castData.error ??
-            "Encrypted ballot could not be queued by the Mix-Relay."
+          castData.error ?? "Unable to submit your vote. Try again."
         );
       }
 
       clearTokenState();
-      setConfirmation({
-        optionNumber: selectedOption.optionNumber,
-        optionTitle: selectedOption.title,
-        optionSubtitle: selectedOption.subtitleOrParty,
-        receiptHash,
-      });
+      setAcceptedReceiptHash(receiptHash);
+      setShowReceipt(false);
       setHasVoted(true);
       setSelectedOptionId(null);
       setShowPin2Modal(false);
@@ -467,92 +444,90 @@ export function ElectionBallotClient({
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "An unexpected error occurred while blind-signing and casting your ballot."
+          : "Unable to submit your vote. Try again."
       );
     } finally {
       setIsSubmitting(false);
-      setStatusStep(null);
     }
   }
 
-  // Ephemeral Immediate Post-Vote Confirmation (Invariant #4)
-  if (confirmation) {
+  // Minimal Post-Vote Screen (never shows chosen candidate)
+  if (acceptedReceiptHash) {
     return (
-      <section className="mt-8 rounded-2xl border border-emerald-200 bg-emerald-50/80 p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-bold uppercase tracking-wide text-emerald-900">
-            Encrypted Ballot Successfully Cast
-          </h2>
-          <span className="rounded-full bg-emerald-200/80 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
-            RFC 9474 Blind-Signed &amp; Anonymous
-          </span>
-        </div>
-
-        <div className="mt-4 rounded-xl border border-emerald-200 bg-white p-4">
-          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Your Selection (Shown Once in Ephemeral Memory)
-          </p>
-          <p className="mt-1 text-base font-bold text-slate-900">
-            #{confirmation.optionNumber} — {confirmation.optionTitle}
-          </p>
-          {confirmation.optionSubtitle && (
-            <p className="text-sm text-slate-600">
-              {confirmation.optionSubtitle}
-            </p>
-          )}
-        </div>
-
-        <div className="mt-4 rounded-xl border border-emerald-200 bg-white p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Cryptographic Receipt Hash (SHA-256 of Ciphertext)
-            </p>
-            <button
-              type="button"
-              onClick={() => handleCopyReceipt(confirmation.receiptHash)}
-              className="rounded-md border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-            >
-              {copiedReceipt ? "Copied!" : "Copy Receipt"}
-            </button>
-          </div>
-          <p className="mt-2 break-all rounded-md bg-slate-900 px-3 py-2 font-mono text-xs text-emerald-300 select-all">
-            {confirmation.receiptHash}
-          </p>
-        </div>
-
-        <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/90 p-4 text-xs leading-relaxed text-sky-950">
-          Your encrypted ballot has been anonymized by the Relay and queued for
-          the next shuffled batch. You can verify your receipt on /results after
-          polls close.
-        </div>
-
-        <p className="mt-4 text-xs leading-relaxed text-emerald-900">
-          <strong>Anti-Coercion Notice:</strong> Save your receipt hash now to
-          verify ballot inclusion on the{" "}
-          <a
-            href={`${ballotBoxUrl.replace(/\/+$/, "")}/results`}
-            className="font-bold underline"
+      <section className="mx-auto max-w-md rounded-2xl border border-[#E2E7EE] bg-white px-8 py-12 text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#ECF6F1] text-[#1E6B4B]">
+          <svg
+            className="h-6 w-6"
+            fill="none"
+            viewBox="0 0 24 24"
+            strokeWidth={2.2}
+            stroke="currentColor"
+            aria-hidden="true"
           >
-            Public Results Board
-          </a>
-          . Your candidate choice is never stored in either database or browser
-          storage and will disappear permanently when you refresh this page or
-          sign in again.
-        </p>
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M4.5 12.75l6 6 9-13.5"
+            />
+          </svg>
+        </div>
 
-        <div className="mt-6 flex flex-wrap gap-3">
+        <h1 className="mt-5 text-xl font-semibold text-[#111827]">
+          Your vote has been accepted successfully.
+        </h1>
+
+        <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
           <Link
             href="/vote"
-            className="inline-flex rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-800"
+            className="inline-flex items-center justify-center rounded-lg bg-[#1D3E6A] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#163154]"
           >
-            Return to Election Roll
+            Back to Votes
           </Link>
           <a
-            href={`${ballotBoxUrl.replace(/\/+$/, "")}/results`}
-            className="inline-flex rounded-xl border border-emerald-700 bg-white px-5 py-2.5 text-sm font-semibold text-emerald-800 transition hover:bg-emerald-50"
+            href={resultsUrl}
+            className="inline-flex items-center justify-center rounded-lg border border-[#E2E7EE] bg-white px-5 py-2.5 text-sm font-medium text-[#111827] transition hover:bg-[#F6F7F9]"
           >
-            Verify Receipt on Ballot Box →
+            View Results
           </a>
+        </div>
+
+        <div className="mt-8 border-t border-[#E2E7EE] pt-5">
+          <button
+            type="button"
+            onClick={() => setShowReceipt((prev) => !prev)}
+            aria-expanded={showReceipt}
+            className="text-xs font-medium text-[#5B6472] transition hover:text-[#1D3E6A]"
+          >
+            {showReceipt
+              ? "Hide receipt code"
+              : "Verify receipt (optional)"}
+          </button>
+
+          {showReceipt && (
+            <div className="mt-3 rounded-xl border border-[#E2E7EE] bg-[#F6F7F9] p-4 text-left">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#5B6472]">
+                  Receipt code
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopyReceipt(acceptedReceiptHash)}
+                  className="rounded-md border border-[#E2E7EE] bg-white px-2.5 py-1 text-xs font-medium text-[#111827] transition hover:bg-[#EDF2F8]"
+                >
+                  {copiedReceipt ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <p className="mt-2 break-all font-mono text-xs tabular-nums text-[#111827] select-all">
+                {acceptedReceiptHash}
+              </p>
+              <a
+                href={resultsUrl}
+                className="mt-3 inline-block text-xs font-medium text-[#1D3E6A] hover:underline"
+              >
+                Check on Results page
+              </a>
+            </div>
+          )}
         </div>
       </section>
     );
@@ -560,35 +535,58 @@ export function ElectionBallotClient({
 
   if (!isEligible) {
     return (
-      <section className="mt-8 rounded-2xl border border-red-200 bg-red-50 p-6">
-        <h2 className="text-base font-semibold text-red-900">
-          Not Eligible for This Election
-        </h2>
-        <p className="mt-1 text-sm text-red-800">
-          Your citizen record is not marked eligible to vote in this election.
-        </p>
+      <section className="mx-auto max-w-md rounded-2xl border border-[#E2E7EE] bg-white px-8 py-12 text-center">
+        <h1 className="text-xl font-semibold text-[#111827]">
+          You are not eligible for this vote.
+        </h1>
+        <div className="mt-6">
+          <Link
+            href="/vote"
+            className="inline-flex items-center justify-center rounded-lg border border-[#E2E7EE] bg-white px-5 py-2.5 text-sm font-medium text-[#111827] transition hover:bg-[#F6F7F9]"
+          >
+            Back to Votes
+          </Link>
+        </div>
       </section>
     );
   }
 
+  // Return / reload state (never shows chosen candidate)
   if (hasVoted && !pendingToken) {
     return (
-      <section className="mt-8 rounded-2xl border border-slate-200 bg-slate-50 p-6">
-        <div className="flex items-start gap-3">
-          <span aria-hidden="true" className="text-xl leading-none">
-            🔒
-          </span>
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">
-              Vote Recorded — Ballot Locked
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              Your participation in this election has been permanently recorded.
-              To protect ballot secrecy and prevent coercion, your encrypted
-              vote is isolated on the Ballot Box service and your candidate
-              choice cannot be displayed again.
-            </p>
-          </div>
+      <section className="mx-auto max-w-md rounded-2xl border border-[#E2E7EE] bg-white px-8 py-12 text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#EDF2F8] text-[#1D3E6A]">
+          <svg
+            className="h-6 w-6"
+            fill="none"
+            viewBox="0 0 24 24"
+            strokeWidth={2}
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M4.5 12.75l6 6 9-13.5"
+            />
+          </svg>
+        </div>
+        <h1 className="mt-5 text-xl font-semibold text-[#111827]">
+          You have already voted.
+        </h1>
+        <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
+          <Link
+            href="/vote"
+            className="inline-flex items-center justify-center rounded-lg bg-[#1D3E6A] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#163154]"
+          >
+            Back to Votes
+          </Link>
+          <a
+            href={resultsUrl}
+            className="inline-flex items-center justify-center rounded-lg border border-[#E2E7EE] bg-white px-5 py-2.5 text-sm font-medium text-[#111827] transition hover:bg-[#F6F7F9]"
+          >
+            View Results
+          </a>
         </div>
       </section>
     );
@@ -596,80 +594,77 @@ export function ElectionBallotClient({
 
   if (!isOpenForVoting) {
     return (
-      <section className="mt-8 rounded-2xl border border-slate-200 bg-slate-50 p-6">
-        <h2 className="text-base font-semibold text-slate-900">
-          Voting Not Currently Open ({election.status})
-        </h2>
-        <p className="mt-1 text-sm text-slate-600">
-          This election is outside its active voting window.
-        </p>
+      <section className="mx-auto max-w-md rounded-2xl border border-[#E2E7EE] bg-white px-8 py-12 text-center">
+        <h1 className="text-xl font-semibold text-[#111827]">
+          Voting is currently closed.
+        </h1>
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-center">
+          <Link
+            href="/vote"
+            className="inline-flex items-center justify-center rounded-lg border border-[#E2E7EE] bg-white px-5 py-2.5 text-sm font-medium text-[#111827] transition hover:bg-[#F6F7F9]"
+          >
+            Back to Votes
+          </Link>
+          <a
+            href={resultsUrl}
+            className="inline-flex items-center justify-center rounded-lg bg-[#1D3E6A] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#163154]"
+          >
+            View Results
+          </a>
+        </div>
       </section>
     );
   }
 
+  const typeLabel =
+    VOTE_TYPE_LABELS[election.electionType] ?? election.electionType;
+
   return (
-    <section className="mt-8 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
-        <div>
-          <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-            {election.electionType} • {election.status}
-          </span>
-          <p className="mt-2 text-xs text-slate-500">
-            Select one option below, then click{" "}
-            <strong>Confirm &amp; Cast</strong> to blind-sign with your 5-digit
-            PIN2 and submit anonymously via the Stateless Mix-Relay.
-          </p>
-        </div>
-        {expectedCardNumber && (
-          <span className="rounded-lg bg-slate-900 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-300">
-            Card: {expectedCardNumber}
-          </span>
-        )}
+    <section className="rounded-2xl border border-[#E2E7EE] bg-white p-6 sm:p-8">
+      <div>
+        <span className="inline-block rounded-full bg-[#EDF2F8] px-2.5 py-0.5 text-xs font-medium text-[#1D3E6A]">
+          {typeLabel}
+        </span>
+        <h1 className="mt-2.5 text-2xl font-semibold tracking-tight text-[#111827]">
+          {election.title}
+        </h1>
+        <p className="mt-1.5 text-sm text-[#5B6472]">
+          Select one choice below.
+        </p>
       </div>
 
-      {pendingToken && (
-        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-          Your unblinded RFC 9474 ballot signature is ready in this tab. Select
-          your choice and click <strong>Confirm &amp; Cast</strong> to encrypt
-          and submit it anonymously to the Ballot Box.
-        </div>
-      )}
-
       {cardLocked && (
-        <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
-          Your Virtual ID Card is locked.{" "}
-          <Link href="/login" className="font-semibold underline">
-            Go to Login to unlock it with your 8-digit PUK
+        <div className="mt-5 rounded-lg border border-[#F5C6C2] bg-[#FEF3F2] px-4 py-3 text-sm text-[#B42318]">
+          Your card is locked.{" "}
+          <Link href="/login?locked=1" className="font-medium underline">
+            Unlock with PUK
           </Link>
-          .
         </div>
       )}
 
       {errorMessage && !showPin2Modal && (
         <div
           role="alert"
-          className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="mt-5 rounded-lg border border-[#F5C6C2] bg-[#FEF3F2] px-4 py-3 text-sm text-[#B42318]"
         >
           {errorMessage}
         </div>
       )}
 
-      <fieldset disabled={isSubmitting} className="mt-5">
-        <legend className="text-sm font-semibold text-slate-900">
-          Official Ballot Options (max {election.maxSelections})
-        </legend>
-        <div className="mt-3 space-y-2.5">
-          {election.ballotOptions.map((option) => {
+      <fieldset disabled={isSubmitting} className="mt-6">
+        <legend className="sr-only">{election.title} choices</legend>
+        <div className="space-y-2.5">
+          {sortedOptions.map((option) => {
             const isSelected = selectedOptionId === option.id;
             return (
               <label
                 key={option.id}
-                className={`flex cursor-pointer items-start gap-3.5 rounded-xl border p-4 transition ${
+                className={`flex cursor-pointer items-center gap-3.5 rounded-xl border p-4 transition ${
                   isSelected
-                    ? "border-sky-600 bg-sky-50/60 ring-2 ring-sky-600/20"
+                    ? "border-[#1D3E6A] bg-[#EDF2F8]"
                     : option.isNoneOfAbove
-                      ? "border-dashed border-slate-300 bg-slate-50/70 hover:border-slate-400"
-                      : "border-slate-200 bg-white hover:border-slate-300"
+                      ? "border-dashed border-[#CBD5E1] bg-[#F6F7F9] hover:border-[#94A3B8]"
+                      : "border-[#E2E7EE] bg-white hover:border-[#C7D6EA]"
                 }`}
               >
                 <input
@@ -681,19 +676,14 @@ export function ElectionBallotClient({
                     setSelectedOptionId(option.id);
                     setErrorMessage(null);
                   }}
-                  className="mt-1 h-4 w-4 accent-sky-700"
+                  className="h-4 w-4 shrink-0 accent-[#1D3E6A]"
                 />
-                <div className="flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-slate-900 px-1.5 font-mono text-xs font-bold text-white">
-                      {option.optionNumber}
-                    </span>
-                    <span className="text-sm font-semibold text-slate-900">
-                      {option.title}
-                    </span>
-                  </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-[#111827]">
+                    {option.title}
+                  </p>
                   {option.subtitleOrParty && (
-                    <p className="mt-1 text-xs text-slate-600">
+                    <p className="mt-0.5 text-xs text-[#5B6472]">
                       {option.subtitleOrParty}
                     </p>
                   )}
@@ -713,40 +703,35 @@ export function ElectionBallotClient({
             setPin2("");
             setShowPin2Modal(true);
           }}
-          className="rounded-xl bg-emerald-700 px-6 py-3 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-lg bg-[#1D3E6A] px-6 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          Confirm &amp; Cast
+          Cast Vote
         </button>
       </div>
 
-      {/* PIN2 Digital Signature & Blind RSA Modal */}
+      {/* Single Confirm Step Asking for 5-Digit PIN2 */}
       {showPin2Modal && selectedOption && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="pin2-dialog-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#111827]/40 p-4 backdrop-blur-[2px]"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
-            <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">
-              RFC 9474 Blind Signature &amp; PIN2 Authorization
-            </p>
+          <div className="w-full max-w-sm rounded-2xl border border-[#E2E7EE] bg-white p-6">
             <h2
               id="pin2-dialog-title"
-              className="mt-1 text-xl font-bold text-slate-900"
+              className="text-lg font-semibold text-[#111827]"
             >
-              Sign &amp; Cast Encrypted Ballot
+              Confirm Your Vote
             </h2>
 
-            <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50/80 p-4">
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-sky-800">
-                Selected Choice
-              </p>
-              <p className="mt-1 text-sm font-bold text-sky-950">
-                #{selectedOption.optionNumber} — {selectedOption.title}
+            <div className="mt-4 rounded-xl border border-[#E2E7EE] bg-[#F6F7F9] p-3.5">
+              <p className="text-xs text-[#5B6472]">Selected choice</p>
+              <p className="mt-0.5 text-sm font-semibold text-[#111827]">
+                {selectedOption.title}
               </p>
               {selectedOption.subtitleOrParty && (
-                <p className="text-xs text-sky-900">
+                <p className="text-xs text-[#5B6472]">
                   {selectedOption.subtitleOrParty}
                 </p>
               )}
@@ -755,31 +740,25 @@ export function ElectionBallotClient({
             {errorMessage && (
               <div
                 role="alert"
-                className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+                className="mt-4 rounded-lg border border-[#F5C6C2] bg-[#FEF3F2] px-3.5 py-2.5 text-sm text-[#B42318]"
               >
-                {errorMessage}
+                {errorMessage}{" "}
+                {cardLocked && (
+                  <Link href="/login?locked=1" className="font-medium underline">
+                    Unlock with PUK
+                  </Link>
+                )}
               </div>
             )}
 
-            {statusStep && isSubmitting && (
-              <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs font-medium text-sky-900">
-                {statusStep}
-              </div>
-            )}
-
-            <form onSubmit={handleSignAndCast} className="mt-4 space-y-4">
+            <form onSubmit={handleSignAndCast} className="mt-5 space-y-4">
               {!pendingToken && !activeCard && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
-                  <p className="text-xs font-semibold text-amber-950">
-                    Virtual ID Card ({expectedCardNumber ?? "required"}) not
-                    detected in browser storage.
+                <div className="rounded-xl border border-[#C7D6EA] bg-[#EDF2F8] p-4">
+                  <p className="text-xs text-[#111827]">
+                    Choose your Virtual ID Card (.eid) file to confirm.
                   </p>
-                  <p className="mt-1 text-xs text-amber-900">
-                    Import your <span className="font-mono">.eid</span> file to
-                    sign with your ECDSA P-256 signing key:
-                  </p>
-                  <label className="mt-3 inline-block cursor-pointer rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-800">
-                    Import .eid Card File
+                  <label className="mt-2.5 inline-block cursor-pointer rounded-lg bg-[#1D3E6A] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[#163154]">
+                    Choose .eid File
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -793,17 +772,12 @@ export function ElectionBallotClient({
 
               {!pendingToken && activeCard && (
                 <div>
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="ballot-pin2"
-                      className="block text-sm font-semibold text-slate-800"
-                    >
-                      Enter 5-Digit PIN2
-                    </label>
-                    <span className="font-mono text-xs text-emerald-700">
-                      {activeCard.cardNumber} Ready ✓
-                    </span>
-                  </div>
+                  <label
+                    htmlFor="ballot-pin2"
+                    className="block text-sm font-medium text-[#111827]"
+                  >
+                    Enter 5-digit PIN2
+                  </label>
                   <input
                     id="ballot-pin2"
                     type="password"
@@ -814,21 +788,15 @@ export function ElectionBallotClient({
                     onChange={(e) =>
                       setPin2(e.target.value.replace(/\D/g, "").slice(0, 5))
                     }
-                    placeholder="•••••"
+                    placeholder="5 digits"
                     required
                     disabled={isSubmitting || cardLocked}
-                    className="mt-1.5 block w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-xl tracking-[0.45em] text-slate-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+                    className="mt-2 block w-full rounded-lg border border-[#E2E7EE] bg-white px-4 py-3 font-mono text-lg tracking-[0.35em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
                   />
-                  <p className="mt-1.5 text-xs text-slate-500">
-                    Your browser blinds a random token before requesting a
-                    signature from the Authority, then casts your RSA-OAEP
-                    encrypted ballot directly to the Ballot Box with zero
-                    cookies.
-                  </p>
                 </div>
               )}
 
-              <div className="flex justify-end gap-3 pt-2">
+              <div className="flex justify-end gap-2.5 pt-1">
                 <button
                   type="button"
                   disabled={isSubmitting}
@@ -837,7 +805,7 @@ export function ElectionBallotClient({
                     setPin2("");
                     setErrorMessage(null);
                   }}
-                  className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                  className="rounded-lg border border-[#E2E7EE] bg-white px-4 py-2.5 text-sm font-medium text-[#5B6472] transition hover:bg-[#F6F7F9] hover:text-[#111827] disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -848,13 +816,9 @@ export function ElectionBallotClient({
                     cardLocked ||
                     (!pendingToken && (!activeCard || pin2.length !== 5))
                   }
-                  className="rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-lg bg-[#1D3E6A] px-5 py-2.5 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {isSubmitting
-                    ? "Blind-Signing & Casting..."
-                    : pendingToken
-                      ? "Encrypt & Cast Ballot"
-                      : "Sign with PIN2 & Cast"}
+                  {isSubmitting ? "Submitting your vote..." : "Cast Vote"}
                 </button>
               </div>
             </form>

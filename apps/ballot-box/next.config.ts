@@ -9,6 +9,7 @@ const nextConfig: NextConfig = {
     "@prisma/client",
     "@cloudflare/blindrsa-ts",
     "sjcl",
+    "shamir-secret-sharing",
   ],
   outputFileTracingRoot: path.join(__dirname, "../../"),
 };

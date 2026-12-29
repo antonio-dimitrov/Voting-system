@@ -1,55 +1,40 @@
 import Link from "next/link";
 import { PublicResultsClient } from "@/components/PublicResultsClient";
-import { getAuthorityBaseUrl } from "@/lib/authority-key";
+import { getPublicAuthorityBaseUrl } from "@/lib/authority-key";
 
 export const dynamic = "force-dynamic";
 
 export default function PublicResultsPage() {
-  const authorityUrl = getAuthorityBaseUrl();
+  const authorityUrl = getPublicAuthorityBaseUrl();
 
   return (
-    <main className="mx-auto max-w-5xl px-6 py-12">
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <Link
-          href="/"
-          className="text-sm font-medium text-slate-600 transition hover:text-slate-900"
-        >
-          ← Back to Ballot Box Home
-        </Link>
-        <div className="flex items-center gap-3">
-          <Link
-            href="/decrees"
-            className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
-          >
-            Signed Decree Portal
-          </Link>
+    <div className="flex min-h-screen flex-col">
+      <header className="border-b border-[#E2E7EE] bg-white">
+        <div className="mx-auto flex max-w-3xl items-center justify-between gap-4 px-6 py-4">
+          <h1 className="text-base font-semibold text-[#111827]">
+            National Voting Results
+          </h1>
           <a
-            href={`${authorityUrl}/vote`}
-            className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-800"
+            href={`${authorityUrl}/login`}
+            className="text-sm font-medium text-[#5B6472] transition hover:text-[#1D3E6A]"
           >
-            Voter Portal (Port 3000) →
+            Sign In to Vote
           </a>
         </div>
-      </div>
-
-      <header className="border-b border-slate-200 pb-6">
-        <p className="text-xs font-semibold uppercase tracking-widest text-slate-600">
-          Public Verification, Live Turnout &amp; Certified Tallies (Ballot Box Service)
-        </p>
-        <h1 className="mt-1 text-3xl font-bold tracking-tight text-slate-900">
-          Public Election Results Board
-        </h1>
-        <p className="mt-2 max-w-3xl text-sm leading-relaxed text-slate-600">
-          Monitor live turnout in real time while per-option vote counts remain
-          strictly hidden during active voting (Core Security Invariant #5).
-          Once an election closes on server time, upload the offline CIK private
-          key (<span className="font-mono">.pem</span>) to decrypt ballots in
-          memory, verify the full SHA-256 audit chain, and publish certified
-          results.
-        </p>
       </header>
 
-      <PublicResultsClient />
-    </main>
+      <main className="mx-auto w-full max-w-3xl flex-1 px-6 py-10">
+        <PublicResultsClient />
+      </main>
+
+      <footer className="py-8 text-center">
+        <Link
+          href="/admin"
+          className="text-xs text-[#9CA3AF] transition hover:text-[#5B6472]"
+        >
+          Admin
+        </Link>
+      </footer>
+    </div>
   );
 }

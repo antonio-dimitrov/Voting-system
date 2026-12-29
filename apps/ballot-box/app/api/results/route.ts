@@ -49,6 +49,8 @@ export async function GET() {
         start_time: true,
         end_time: true,
         status: true,
+        threshold_k: true,
+        total_shares_n: true,
         decree_number: true,
         published_at: true,
         total_tallied_ballots: true,
@@ -113,6 +115,8 @@ export async function GET() {
       startTime: election.start_time.toISOString(),
       endTime: election.end_time.toISOString(),
       status: effectiveStatus,
+      thresholdK: election.threshold_k,
+      totalSharesN: election.total_shares_n,
       decreeNumber: election.decree_number,
       publishedAt: election.published_at
         ? election.published_at.toISOString()

@@ -12,8 +12,7 @@ node_modules/
 /coverage
 
 # Next.js
-/.next/
-apps/*/.next/
+.next/
 /out/
 apps/*/out/
 
@@ -26,6 +25,8 @@ apps/*/generated/
 # Misc
 .DS_Store
 *.pem
+*.share
+*.eid
 
 # Debug
 npm-debug.log*

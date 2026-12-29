@@ -1,5 +1,10 @@
 import "dotenv/config";
-import { generateElectionKeyPair } from "@evoting/shared-crypto/election-keys";
+import {
+  DEFAULT_THRESHOLD_K,
+  DEFAULT_TOTAL_SHARES_N,
+  encryptAndSplitElectionPrivateKey,
+  generateElectionKeyPair,
+} from "@evoting/shared-crypto/election-keys";
 import { ElectionStatus, ElectionType, PrismaClient } from "@prisma-ballot/client";
 import { appendAuditLog } from "../lib/audit";
 
@@ -91,6 +96,52 @@ async function ensureElectionAuditEvent(
   }
 }
 
+interface SeedElectionMetadata {
+  title: string;
+  election_type: ElectionType;
+  max_selections: number;
+  election_date: Date;
+  start_time: Date;
+  end_time: Date;
+  status: ElectionStatus;
+}
+
+async function upsertSeedElection(id: string, metadata: SeedElectionMetadata) {
+  const existing = await prisma.election.findUnique({
+    where: { id },
+    select: { id: true },
+  });
+
+  if (existing) {
+    return prisma.election.update({
+      where: { id },
+      data: metadata,
+    });
+  }
+
+  const keys = generateElectionKeyPair();
+  const encrypted = await encryptAndSplitElectionPrivateKey(
+    keys.privateKeyPem,
+    DEFAULT_TOTAL_SHARES_N,
+    DEFAULT_THRESHOLD_K
+  );
+
+  return prisma.election.upsert({
+    where: { id },
+    update: metadata,
+    create: {
+      id,
+      ...metadata,
+      public_key_pem: keys.publicKeyPem,
+      encrypted_private_key: encrypted.encryptedPrivateKey,
+      key_iv: encrypted.keyIv,
+      key_auth_tag: encrypted.keyAuthTag,
+      threshold_k: encrypted.thresholdK,
+      total_shares_n: encrypted.totalSharesN,
+    },
+  });
+}
+
 async function main() {
   console.log("Seeding Ballot Box Database (ballot_db)...");
 
@@ -98,17 +149,9 @@ async function main() {
   const activeEndTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
   // 1. Upsert Election A: ACTIVE Presidential Election
-  const existingPresidential = await prisma.election.findUnique({
-    where: { id: SEED_PRESIDENTIAL_ELECTION_ID },
-    select: { id: true },
-  });
-  const presidentialKeys = existingPresidential
-    ? null
-    : generateElectionKeyPair();
-
-  const presidentialElection = await prisma.election.upsert({
-    where: { id: SEED_PRESIDENTIAL_ELECTION_ID },
-    update: {
+  const presidentialElection = await upsertSeedElection(
+    SEED_PRESIDENTIAL_ELECTION_ID,
+    {
       title: "2026 Presidential Election of the Republic of Bulgaria",
       election_type: ElectionType.PRESIDENTIAL,
       max_selections: 1,
@@ -116,19 +159,8 @@ async function main() {
       start_time: new Date("2026-12-14T05:00:00.000Z"),
       end_time: activeEndTime,
       status: ElectionStatus.ACTIVE,
-    },
-    create: {
-      id: SEED_PRESIDENTIAL_ELECTION_ID,
-      title: "2026 Presidential Election of the Republic of Bulgaria",
-      election_type: ElectionType.PRESIDENTIAL,
-      max_selections: 1,
-      election_date: PRESIDENTIAL_ELECTION_DATE,
-      start_time: new Date("2026-12-14T05:00:00.000Z"),
-      end_time: activeEndTime,
-      status: ElectionStatus.ACTIVE,
-      public_key_pem: presidentialKeys!.publicKeyPem,
-    },
-  });
+    }
+  );
 
   for (const option of PRESIDENTIAL_OPTIONS) {
     await prisma.ballotOption.upsert({
@@ -154,15 +186,9 @@ async function main() {
   }
 
   // 2. Upsert Election B: SETUP National Referendum
-  const existingReferendum = await prisma.election.findUnique({
-    where: { id: SEED_REFERENDUM_ELECTION_ID },
-    select: { id: true },
-  });
-  const referendumKeys = existingReferendum ? null : generateElectionKeyPair();
-
-  const referendumElection = await prisma.election.upsert({
-    where: { id: SEED_REFERENDUM_ELECTION_ID },
-    update: {
+  const referendumElection = await upsertSeedElection(
+    SEED_REFERENDUM_ELECTION_ID,
+    {
       title: "2027 National Referendum on Electronic Voting Adoption",
       election_type: ElectionType.REFERENDUM,
       max_selections: 1,
@@ -170,19 +196,8 @@ async function main() {
       start_time: new Date("2027-01-17T05:00:00.000Z"),
       end_time: new Date("2027-01-17T18:00:00.000Z"),
       status: ElectionStatus.SETUP,
-    },
-    create: {
-      id: SEED_REFERENDUM_ELECTION_ID,
-      title: "2027 National Referendum on Electronic Voting Adoption",
-      election_type: ElectionType.REFERENDUM,
-      max_selections: 1,
-      election_date: REFERENDUM_ELECTION_DATE,
-      start_time: new Date("2027-01-17T05:00:00.000Z"),
-      end_time: new Date("2027-01-17T18:00:00.000Z"),
-      status: ElectionStatus.SETUP,
-      public_key_pem: referendumKeys!.publicKeyPem,
-    },
-  });
+    }
+  );
 
   for (const option of REFERENDUM_OPTIONS) {
     await prisma.ballotOption.upsert({

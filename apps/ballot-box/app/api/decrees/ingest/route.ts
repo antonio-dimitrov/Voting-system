@@ -1,5 +1,10 @@
 import { ElectionStatus } from "@prisma-ballot/client";
-import { generateElectionKeyPair } from "@evoting/shared-crypto/election-keys";
+import {
+  DEFAULT_THRESHOLD_K,
+  DEFAULT_TOTAL_SHARES_N,
+  encryptAndSplitElectionPrivateKey,
+  generateElectionKeyPair,
+} from "@evoting/shared-crypto/election-keys";
 import { NextResponse } from "next/server";
 import { appendAuditLogInTransaction, appendAuditLogLocked } from "@/lib/audit";
 import { getAuthorityBaseUrl } from "@/lib/authority-key";
@@ -130,6 +135,12 @@ export async function POST(request: Request) {
   }
 
   const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+  const encryptedKeyBundle = await encryptAndSplitElectionPrivateKey(
+    privateKeyPem,
+    DEFAULT_TOTAL_SHARES_N,
+    DEFAULT_THRESHOLD_K
+  );
+
   const now = new Date();
   const initialStatus = computeEffectiveElectionStatus(
     {
@@ -151,6 +162,11 @@ export async function POST(request: Request) {
         end_time: validation.endTimeDate,
         status: initialStatus,
         public_key_pem: publicKeyPem,
+        encrypted_private_key: encryptedKeyBundle.encryptedPrivateKey,
+        key_iv: encryptedKeyBundle.keyIv,
+        key_auth_tag: encryptedKeyBundle.keyAuthTag,
+        threshold_k: encryptedKeyBundle.thresholdK,
+        total_shares_n: encryptedKeyBundle.totalSharesN,
         decree_number: payload.decreeNumber,
         decree_hash: decreeHash,
         ballot_options: {
@@ -171,6 +187,8 @@ export async function POST(request: Request) {
         start_time: true,
         end_time: true,
         status: true,
+        threshold_k: true,
+        total_shares_n: true,
         decree_number: true,
         decree_hash: true,
         ballot_options: {
@@ -199,6 +217,8 @@ export async function POST(request: Request) {
         electionType: election.election_type,
         initialStatus: election.status,
         optionCount: election.ballot_options.length,
+        thresholdK: encryptedKeyBundle.thresholdK,
+        totalSharesN: encryptedKeyBundle.totalSharesN,
       },
     });
 
@@ -207,6 +227,13 @@ export async function POST(request: Request) {
 
   // Notify isolated Authority service over HTTP to populate voter_eligibility in authority_db
   const eligibleCitizenCount = await syncEligibilityWithAuthority(created.id);
+
+  const trusteeShares = encryptedKeyBundle.sharesHex.map((shareHex, index) => ({
+    electionId: created.id,
+    trusteeIndex: index + 1,
+    shareHex,
+    filename: `election_${created.id}_trustee_${index + 1}.share`,
+  }));
 
   return NextResponse.json(
     {
@@ -220,6 +247,8 @@ export async function POST(request: Request) {
         startTime: created.start_time.toISOString(),
         endTime: created.end_time.toISOString(),
         status: created.status,
+        thresholdK: created.threshold_k,
+        totalSharesN: created.total_shares_n,
         decreeNumber: created.decree_number,
         decreeHash: created.decree_hash,
         eligibleCitizenCount,
@@ -231,8 +260,11 @@ export async function POST(request: Request) {
           isNoneOfAbove: opt.is_none_of_above,
         })),
       },
-      privateKeyPem,
-      privateKeyFilename: `election_${created.id}_private.pem`,
+      threshold: {
+        k: encryptedKeyBundle.thresholdK,
+        n: encryptedKeyBundle.totalSharesN,
+      },
+      trusteeShares,
     },
     { status: 201, headers: { "Cache-Control": "no-store" } }
   );

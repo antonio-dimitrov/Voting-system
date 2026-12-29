@@ -121,11 +121,12 @@ export async function POST(request: Request) {
     ipHash: guard.ipHash,
   });
 
-  const isDevMode = process.env.NODE_ENV !== "production";
+  const showDevOtp =
+    process.env.NODE_ENV !== "production" || process.env.SHOW_DEV_OTP === "true";
 
   return NextResponse.json({
     message: GENERIC_ENROLLMENT_MESSAGE,
     enrollmentToken,
-    ...(isDevMode ? { devOtp: otp } : {}),
+    ...(showDevOtp ? { devOtp: otp } : {}),
   });
 }

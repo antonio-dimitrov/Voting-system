@@ -121,7 +121,7 @@ describe("Distributed RFC 9474 Blind-Sign (Authority) + Anonymous Cast (Ballot B
     clearEidAuthStores();
   });
 
-  it("truncates ballot_box timestamps strictly to the UTC hour boundary", () => {
+  it("truncates used_tokens timestamps strictly to the UTC hour boundary", () => {
     const raw = new Date("2026-12-15T14:37:52.987Z");
     const truncated = truncateToHour(raw);
 

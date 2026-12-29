@@ -7,7 +7,7 @@ This document defines the authoritative architecture, monorepo layout, dual-data
 ## 1. Distributed Monorepo Topology (npm Workspaces)
 
 ```text
-├── docker-compose.yml              # Two physically isolated PostgreSQL 16 containers
+├── docker-compose.yml              # 5-container isolated cluster (3 bridge networks)
 ├── packages/
 │   └── shared-crypto/              # @evoting/shared-crypto
 │       ├── src/base64.ts           # Browser/Node safe base64, hex, and PEM helpers
@@ -34,19 +34,22 @@ This document defines the authoritative architecture, monorepo layout, dual-data
 | Ballot Box Database | PostgreSQL 16 container `postgres-ballot` on `localhost:5434` (`ballot_net`) |
 | Authentication | Simulated Estonian Smart Card (ECDSA P-256 Auth + Sign keys, PIN1 / PIN2 / PUK, 15-min HttpOnly JWT) |
 | Blind Signatures | True RFC 9474 RSA Blind Signatures via `@cloudflare/blindrsa-ts` (`RSABSSA.SHA384.PSS.Randomized()`) |
-| Ballot Encryption | Client-side Web Crypto RSA-OAEP (SHA-256) with offline election private keys |
+| Ballot Encryption | Client-side Web Crypto RSA-OAEP (SHA-256); RSA private key encrypted at rest with AES-256-GCM and split into 3-of-5 Shamir trustee shares (`shamir-secret-sharing`) |
 | Audit Trail | Append-only SHA-256 hash-chained `audit_logs` on Ballot Box (`ballot_db`) |
 
 ---
 
-## 2. Physical Dual-Database Isolation (`docker-compose.yml`)
+## 2. Physical 5-Container Network & Dual-Database Isolation (`docker-compose.yml`)
 
-Two separate PostgreSQL 16 containers run on completely separate Docker bridge networks with **zero cross-database connections, foreign keys, or shared credentials**:
+Five isolated containers run across three separate Docker bridge networks (`authority_net`, `relay_net`, `ballot_net`) with **zero cross-database connections, foreign keys, or shared credentials**:
 
-| Service | Host Port | Database | Network | Credentials | Owning App |
-| --- | --- | --- | --- | --- | --- |
-| `postgres-authority` | `5433` | `authority_db` | `authority_net` | `authority` / `authority_pass` | `apps/authority` ONLY |
-| `postgres-ballot` | `5434` | `ballot_db` | `ballot_net` | `ballot` / `ballot_pass` | `apps/ballot-box` ONLY |
+| Service | Host Port | Network(s) | Database / Access | Notes |
+| --- | --- | --- | --- | --- |
+| `postgres-authority` | `5433` | `authority_net` | `authority_db` (`authority` / `authority_pass`) | Accessed by `authority` ONLY |
+| `authority` | `3000` | `authority_net` | `postgres-authority` ONLY | CANNOT reach `postgres-ballot` |
+| `relay` | `3001` | `relay_net` | NONE | Stateless Mix-Relay; zero DB access |
+| `ballot-box` | `3002` | `relay_net`, `ballot_net` | `postgres-ballot` ONLY | CANNOT reach `postgres-authority` |
+| `postgres-ballot` | `5434` | `ballot_net` | `ballot_db` (`ballot` / `ballot_pass`) | Accessed by `ballot-box` ONLY |
 
 ### Schema A — Authority Database (`apps/authority/prisma/schema.prisma`)
 
@@ -57,7 +60,7 @@ Two separate PostgreSQL 16 containers run on completely separate Docker bridge n
 
 ### Schema B — Ballot Box Database (`apps/ballot-box/prisma/schema.prisma`)
 
-- `elections`: `id`, `title`, `election_type`, `max_selections`, `election_date`, `start_time`, `end_time`, `status`, `public_key_pem`, `decree_number`, `decree_hash`, `published_at`, `total_tallied_ballots`, `invalid_ballots_count`, `audit_chain_verified`, `certified_audit_head_hash`
+- `elections`: `id`, `title`, `election_type`, `max_selections`, `election_date`, `start_time`, `end_time`, `status`, `public_key_pem`, `encrypted_private_key`, `key_iv`, `key_auth_tag`, `threshold_k` (default `3`), `total_shares_n` (default `5`), `decree_number`, `decree_hash`, `published_at`, `total_tallied_ballots`, `invalid_ballots_count`, `audit_chain_verified`, `certified_audit_head_hash`
 - `ballot_options`: `id`, `election_id` (FK), `option_number`, `title`, `subtitle_or_party`, `is_none_of_above`, `certified_vote_count`
 - `used_tokens`: `id`, `election_id` (FK), `token_hash` (UNIQUE `SHA-256(preparedMsg)`), `used_at` (UTC-hour truncated)
 - `ballot_box`: `id` (random UUID v4), `election_id` (FK), `encrypted_vote`, `receipt_hash` (UNIQUE `SHA-256(encryptedVote)`) — zero timestamps (`cast_at` removed)
@@ -121,5 +124,5 @@ Two separate PostgreSQL 16 containers run on completely separate Docker bridge n
 2. **Zero Plain-Text EGN Persistence**: Bulgarian EGNs are validated in memory (format, century offsets, leap-year calendar date, official weighted checksum, 18+ age check) and hashed with salted SHA-256 (`egn_hash`). Raw EGNs are never stored or logged.
 3. **Atomic 1-Person-1-Vote Enforcement**: Authority enforces one blind signature per `(citizen_id, election_id)` via `SELECT ... FOR UPDATE` on `voter_eligibility`. Ballot Box enforces one cast per unblinded token via `UNIQUE(token_hash)` on `used_tokens`.
 4. **Post-Vote Coercion Protection**: Selected ballot options are displayed ONLY in ephemeral client memory immediately after casting and never persisted to DB, cookies, `localStorage`, or `sessionStorage`.
-5. **Zero Interim Tally Leakage**: Per-option vote counts remain strictly hidden until the election closes on server time and the offline CIK private key certifies publication (`PUBLISHED`).
+5. **Zero Interim Tally Leakage**: Per-option vote counts remain strictly hidden until the election closes on server time and a 3-of-5 Shamir trustee threshold reconstructs the AES-256-GCM key to decrypt the RSA private key in RAM and certify publication (`PUBLISHED`).
 6. **Tamper-Evident Append-Only Audit Trail**: Ballot Box appends security events to `audit_logs` with SHA-256 hash chaining (`prev_row_hash -> row_hash`) and PostgreSQL advisory locks. Application code never updates or deletes audit rows.

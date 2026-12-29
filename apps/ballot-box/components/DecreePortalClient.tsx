@@ -21,6 +21,13 @@ interface EditableOption {
   isNoneOfAbove: boolean;
 }
 
+interface TrusteeShareDownload {
+  electionId: string;
+  trusteeIndex: number;
+  shareHex: string;
+  filename: string;
+}
+
 interface IngestedKeyResult {
   electionId: string;
   title: string;
@@ -29,8 +36,9 @@ interface IngestedKeyResult {
   endTime: string;
   decreeNumber: string;
   eligibleCitizenCount: number;
-  privateKeyPem: string;
-  privateKeyFilename: string;
+  thresholdK: number;
+  totalSharesN: number;
+  trusteeShares: TrusteeShareDownload[];
 }
 
 function toDatetimeLocalValue(date: Date): string {
@@ -43,12 +51,21 @@ function makeDefaultDecreeNumber(): string {
   return `UKAZ-2026-${suffix}`;
 }
 
-function triggerPemDownload(filename: string, pemContent: string): void {
-  const blob = new Blob([pemContent], { type: "application/x-pem-file" });
+function triggerShareDownload(share: TrusteeShareDownload): void {
+  const jsonContent = JSON.stringify(
+    {
+      electionId: share.electionId,
+      trusteeIndex: share.trusteeIndex,
+      shareHex: share.shareHex,
+    },
+    null,
+    2
+  );
+  const blob = new Blob([jsonContent], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename;
+  link.download = share.filename;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -114,9 +131,12 @@ export function DecreePortalClient({
   // Raw JSON envelope tab state
   const [rawEnvelopeJson, setRawEnvelopeJson] = useState("");
 
-  // Feedback & one-time private key result
+  // Feedback & one-time 3-of-5 Shamir trustee shares result
   const [ingestedKeyResult, setIngestedKeyResult] =
     useState<IngestedKeyResult | null>(null);
+  const [downloadedTrusteeIndices, setDownloadedTrusteeIndices] = useState<
+    Set<number>
+  >(() => new Set());
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -171,10 +191,12 @@ export function DecreePortalClient({
         status: string;
         decreeNumber: string;
         eligibleCitizenCount: number;
+        thresholdK?: number;
+        totalSharesN?: number;
         ballotOptions: unknown[];
       };
-      privateKeyPem?: string;
-      privateKeyFilename?: string;
+      threshold?: { k: number; n: number };
+      trusteeShares?: TrusteeShareDownload[];
       error?: string;
     };
 
@@ -182,15 +204,13 @@ export function DecreePortalClient({
       !res.ok ||
       !data.ingested ||
       !data.election ||
-      !data.privateKeyPem ||
-      !data.privateKeyFilename
+      !Array.isArray(data.trusteeShares) ||
+      data.trusteeShares.length === 0
     ) {
       throw new Error(data.error ?? "Signed decree ingestion failed.");
     }
 
-    // Trigger immediate offline private-key file download in the browser
-    triggerPemDownload(data.privateKeyFilename, data.privateKeyPem);
-
+    setDownloadedTrusteeIndices(new Set());
     setIngestedKeyResult({
       electionId: data.election.id,
       title: data.election.title,
@@ -199,8 +219,12 @@ export function DecreePortalClient({
       endTime: data.election.endTime,
       decreeNumber: data.election.decreeNumber,
       eligibleCitizenCount: data.election.eligibleCitizenCount,
-      privateKeyPem: data.privateKeyPem,
-      privateKeyFilename: data.privateKeyFilename,
+      thresholdK: data.threshold?.k ?? data.election.thresholdK ?? 3,
+      totalSharesN:
+        data.threshold?.n ??
+        data.election.totalSharesN ??
+        data.trusteeShares.length,
+      trusteeShares: data.trusteeShares,
     });
 
     setElections((prev) => [
@@ -340,18 +364,36 @@ export function DecreePortalClient({
     setOptions((prev) => prev.filter((_, idx) => idx !== index));
   }
 
+  function handleDownloadSingleShare(share: TrusteeShareDownload) {
+    triggerShareDownload(share);
+    setDownloadedTrusteeIndices((prev) => {
+      const next = new Set(prev);
+      next.add(share.trusteeIndex);
+      return next;
+    });
+  }
+
+  function handleDownloadAllShares() {
+    if (!ingestedKeyResult) return;
+    ingestedKeyResult.trusteeShares.forEach((share, idx) => {
+      window.setTimeout(() => {
+        handleDownloadSingleShare(share);
+      }, idx * 150);
+    });
+  }
+
   return (
     <div className="mt-8 space-y-8">
-      {/* One-Time Offline Private Key Download Alert */}
+      {/* One-Time 3-of-5 Shamir Trustee Shares Distribution Banner */}
       {ingestedKeyResult && (
         <section
-          data-testid="offline-private-key-banner"
+          data-testid="trustee-shares-banner"
           className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-6 shadow-xs"
         >
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <p className="text-xs font-bold uppercase tracking-wider text-amber-800">
-                Decree Verified &amp; Election Created — Offline CIK Private Key Downloaded
+                Decree Verified &amp; Election Created — {ingestedKeyResult.thresholdK}-of-{ingestedKeyResult.totalSharesN} Shamir Trustee Shares Ready
               </p>
               <h2 className="mt-1 text-lg font-bold text-amber-950">
                 {ingestedKeyResult.title}
@@ -367,31 +409,83 @@ export function DecreePortalClient({
                 </span>{" "}
                 • Eligible Roll Synced:{" "}
                 <strong>{ingestedKeyResult.eligibleCitizenCount}</strong>{" "}
-                citizens
+                citizens • Threshold:{" "}
+                <strong>
+                  {ingestedKeyResult.thresholdK} of {ingestedKeyResult.totalSharesN} trustees required
+                </strong>{" "}
+                • Downloaded:{" "}
+                <strong>
+                  {downloadedTrusteeIndices.size} / {ingestedKeyResult.totalSharesN}
+                </strong>
               </p>
             </div>
             <button
               type="button"
-              onClick={() =>
-                triggerPemDownload(
-                  ingestedKeyResult.privateKeyFilename,
-                  ingestedKeyResult.privateKeyPem
-                )
-              }
+              onClick={handleDownloadAllShares}
               className="rounded-xl bg-amber-800 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-amber-900"
             >
-              Download {ingestedKeyResult.privateKeyFilename} Again
+              Download All {ingestedKeyResult.totalSharesN} Trustee Shares
             </button>
           </div>
 
-          <p className="mt-3 text-xs leading-relaxed text-amber-950">
-            <strong>Critical Offline Custody Notice:</strong> Only the SPKI
-            public key was stored in PostgreSQL. The server has permanently
-            discarded{" "}
-            <span className="font-mono font-semibold">
-              {ingestedKeyResult.privateKeyFilename}
-            </span>
-            . Keep this `.pem` file safe and upload it on the{" "}
+          <div className="mt-4 grid gap-3 sm:grid-cols-5">
+            {ingestedKeyResult.trusteeShares.map((share) => {
+              const isDownloaded = downloadedTrusteeIndices.has(
+                share.trusteeIndex
+              );
+              return (
+                <div
+                  key={share.trusteeIndex}
+                  className={`flex flex-col justify-between rounded-xl border p-3 ${
+                    isDownloaded
+                      ? "border-emerald-300 bg-emerald-50/80"
+                      : "border-amber-300 bg-white"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-bold text-slate-900">
+                        Trustee #{share.trusteeIndex}
+                      </span>
+                      {isDownloaded && (
+                        <span className="rounded-full bg-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900">
+                          Downloaded ✓
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className="mt-1 truncate font-mono text-[10px] text-slate-600"
+                      title={share.filename}
+                    >
+                      {share.filename}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadSingleShare(share)}
+                    className={`mt-3 w-full rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                      isDownloaded
+                        ? "border border-emerald-400 bg-white text-emerald-900 hover:bg-emerald-100"
+                        : "bg-amber-700 text-white hover:bg-amber-800"
+                    }`}
+                  >
+                    {isDownloaded ? "Download Again" : "Download .share"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <p className="mt-4 text-xs leading-relaxed text-amber-950">
+            <strong>Critical Threshold Custody Notice:</strong> The election
+            RSA-2048 private key was encrypted at rest with a random 256-bit
+            AES-GCM key, and that AES key was split into{" "}
+            {ingestedKeyResult.totalSharesN} Shamir shares. The server has
+            permanently discarded the raw AES key and raw RSA private key from
+            memory. Distribute each <span className="font-mono">.share</span>{" "}
+            file to a separate trustee. Any{" "}
+            <strong>{ingestedKeyResult.thresholdK}</strong> trustees must
+            upload their shares on the{" "}
             <Link href="/results" className="font-bold underline">
               Public Results Board
             </Link>{" "}
@@ -399,7 +493,7 @@ export function DecreePortalClient({
             <span className="font-mono">
               {new Date(ingestedKeyResult.endTime).toLocaleString()}
             </span>{" "}
-            to decrypt ballots and certify the official tally.
+            to unlock the key in RAM and certify the official tally.
           </p>
         </section>
       )}
@@ -722,8 +816,8 @@ export function DecreePortalClient({
                 className="flex-1 rounded-xl bg-amber-700 px-5 py-3 text-sm font-semibold text-white transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {isSubmitting
-                  ? "Signing, Generating RSA Keypair & Ingesting..."
-                  : "Sign & Issue Test Decree (Download Offline .pem)"}
+                  ? "Signing, Generating RSA Keypair & Splitting 3-of-5 Shares..."
+                  : "Sign & Issue Test Decree (Generate 3-of-5 Trustee Shares)"}
               </button>
               <button
                 type="button"

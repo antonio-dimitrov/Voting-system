@@ -16,18 +16,85 @@ import { parseAndValidateEgn, validateEgnForElection } from "@evoting/shared-cry
 import { SEED_CITIZENS } from "../apps/authority/prisma/seed";
 
 describe("Zero-Trust Distributed Security Invariants & Dual-Database Isolation", () => {
-  it("Docker Compose defines completely isolated postgres-authority and postgres-ballot networks and ports", () => {
+  it("Docker Compose defines 5 isolated containers across authority_net, relay_net, and ballot_net", () => {
     const composePath = path.resolve(process.cwd(), "docker-compose.yml");
     const composeText = fs.readFileSync(composePath, "utf8");
 
-    expect(composeText).toContain("postgres-authority");
-    expect(composeText).toContain("postgres-ballot");
+    for (const service of [
+      "postgres-authority:",
+      "authority:",
+      "relay:",
+      "ballot-box:",
+      "postgres-ballot:",
+    ]) {
+      expect(composeText).toContain(service);
+    }
     expect(composeText).toContain("5433:5432");
     expect(composeText).toContain("5434:5432");
+    expect(composeText).toContain("3000:3000");
+    expect(composeText).toContain("3001:3001");
+    expect(composeText).toContain("3002:3002");
     expect(composeText).toContain("authority_net");
+    expect(composeText).toContain("relay_net");
     expect(composeText).toContain("ballot_net");
     expect(composeText).toContain("authority_db");
     expect(composeText).toContain("ballot_db");
+
+    // Verify per-service network isolation blocks
+    const extractBlock = (name: string, nextName?: string): string => {
+      const start = composeText.indexOf(`\n  ${name}:\n`);
+      expect(start).toBeGreaterThan(-1);
+      const end = nextName
+        ? composeText.indexOf(`\n  ${nextName}:\n`, start + 1)
+        : composeText.indexOf("\nnetworks:", start + 1);
+      return composeText.slice(start, end);
+    };
+
+    const pgAuthBlock = extractBlock("postgres-authority", "authority");
+    const authBlock = extractBlock("authority", "relay");
+    const relayBlock = extractBlock("relay", "ballot-box");
+    const ballotBoxBlock = extractBlock("ballot-box", "postgres-ballot");
+    const pgBallotBlock = extractBlock("postgres-ballot");
+
+    expect(pgAuthBlock).toContain("- authority_net");
+    expect(pgAuthBlock).not.toContain("ballot_net");
+    expect(pgAuthBlock).not.toContain("relay_net");
+
+    expect(authBlock).toContain("- authority_net");
+    expect(authBlock).not.toContain("ballot_net");
+    expect(authBlock).not.toContain("relay_net");
+    expect(authBlock).not.toContain("BALLOT_DATABASE_URL");
+
+    expect(relayBlock).toContain("- relay_net");
+    expect(relayBlock).not.toContain("authority_net");
+    expect(relayBlock).not.toContain("ballot_net");
+    expect(relayBlock).not.toContain("DATABASE_URL");
+
+    expect(ballotBoxBlock).toContain("- relay_net");
+    expect(ballotBoxBlock).toContain("- ballot_net");
+    expect(ballotBoxBlock).not.toContain("authority_net");
+    expect(ballotBoxBlock).not.toContain("AUTHORITY_DATABASE_URL");
+
+    expect(pgBallotBlock).toContain("- ballot_net");
+    expect(pgBallotBlock).not.toContain("authority_net");
+    expect(pgBallotBlock).not.toContain("relay_net");
+
+    // Verify all 3 production Dockerfiles exist and relay Dockerfile has zero DB/Prisma references
+    expect(
+      fs.existsSync(path.resolve(process.cwd(), "apps/authority/Dockerfile"))
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.resolve(process.cwd(), "apps/ballot-box/Dockerfile"))
+    ).toBe(true);
+    const relayDockerfile = fs.readFileSync(
+      path.resolve(process.cwd(), "apps/relay/Dockerfile"),
+      "utf8"
+    );
+    const relayDockerfileCode = relayDockerfile
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith("#"))
+      .join("\n");
+    expect(relayDockerfileCode).not.toMatch(/prisma|postgres|DATABASE_URL|\bpg\b/i);
   });
 
   it("Invariant #1: Authority Schema A and Ballot Box Schema B are physically separated with zero cross-DB links", () => {
@@ -74,6 +141,17 @@ describe("Zero-Trust Distributed Security Invariants & Dual-Database Isolation",
     }
     expect(ballotSchema).toContain('env("BALLOT_DATABASE_URL")');
     expect(ballotSchema).not.toContain("AUTHORITY_DATABASE_URL");
+    // Phase C Shamir 3-of-5 encrypted key columns present; no plaintext private key column
+    for (const col of [
+      "encrypted_private_key",
+      "key_iv",
+      "key_auth_tag",
+      "threshold_k",
+      "total_shares_n",
+    ]) {
+      expect(ballotSchema).toContain(col);
+    }
+    expect(ballotSchema).not.toMatch(/^\s*private_key_pem\s+/m);
     for (const forbidden of [
       '@@map("citizens_registry")',
       '@@map("virtual_id_cards")',

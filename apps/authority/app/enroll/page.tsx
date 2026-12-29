@@ -19,6 +19,8 @@ interface IssuedCardSecrets {
   puk: string;
 }
 
+type SecretKey = "pin1" | "pin2" | "puk";
+
 export default function EnrollPage() {
   const [step, setStep] = useState<EnrollStep>("EGN");
   const [egn, setEgn] = useState("");
@@ -28,22 +30,20 @@ export default function EnrollPage() {
     null
   );
 
-  const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const [devOtp, setDevOtp] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [downloaded, setDownloaded] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<SecretKey | null>(null);
 
   async function handleRequestOtp(e: React.FormEvent) {
     e.preventDefault();
     setErrorMessage(null);
-    setInfoMessage(null);
     setDevOtp(null);
 
     const cleanedEgn = egn.replace(/\D/g, "");
     if (cleanedEgn.length !== 10) {
-      setErrorMessage("Please enter a valid 10-digit Bulgarian EGN.");
+      setErrorMessage("Enter a valid 10-digit EGN.");
       return;
     }
 
@@ -66,14 +66,10 @@ export default function EnrollPage() {
       setEgn("");
 
       if (!res.ok) {
-        setErrorMessage(data.error ?? "Unable to process enrollment request.");
+        setErrorMessage(data.error ?? "Unable to request a verification code.");
         return;
       }
 
-      setInfoMessage(
-        data.message ??
-          "If this EGN is eligible, a verification code has been sent."
-      );
       if (data.enrollmentToken) {
         setEnrollmentToken(data.enrollmentToken);
       }
@@ -82,7 +78,7 @@ export default function EnrollPage() {
       }
       setStep("OTP");
     } catch {
-      setErrorMessage("Network error while requesting verification code.");
+      setErrorMessage("Unable to reach the server. Try again.");
     } finally {
       setIsLoading(false);
     }
@@ -91,24 +87,17 @@ export default function EnrollPage() {
   async function handleVerifyOtpAndIssueCard(e: React.FormEvent) {
     e.preventDefault();
     setErrorMessage(null);
-    setStatusMessage(null);
 
     const cleanedOtp = otp.replace(/\D/g, "");
     if (cleanedOtp.length !== 6) {
-      setErrorMessage("Please enter the 6-digit verification code.");
+      setErrorMessage("Enter the 6-digit verification code.");
       return;
     }
 
     setIsLoading(true);
     try {
-      setStatusMessage(
-        "Generating ECDSA P-256 authentication & signing keypairs in your browser..."
-      );
       const keyPairs = await generateVirtualCardKeyPairs();
 
-      setStatusMessage(
-        "Verifying OTP and registering your Virtual Smart Card public keys..."
-      );
       const res = await fetch("/api/auth/enroll/issue-card", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -140,14 +129,10 @@ export default function EnrollPage() {
         !data.pin2 ||
         !data.puk
       ) {
-        setErrorMessage(
-          data.error ?? "Invalid or expired verification code."
-        );
+        setErrorMessage(data.error ?? "Invalid or expired verification code.");
         return;
       }
 
-      // Build .eid card JSON containing ONLY card metadata + ECDSA P-256 keypairs
-      // (NEVER raw EGN, PIN1, PIN2, or PUK)
       const card: VirtualIdCardFile = {
         version: 1,
         issuer: VIRTUAL_CARD_ISSUER,
@@ -177,11 +162,10 @@ export default function EnrollPage() {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "Network or Web Crypto error while issuing Virtual ID Card."
+          : "Unable to create your Virtual ID Card. Try again."
       );
     } finally {
       setIsLoading(false);
-      setStatusMessage(null);
     }
   }
 
@@ -191,134 +175,108 @@ export default function EnrollPage() {
     setDownloaded(true);
   }
 
+  async function handleCopySecret(key: SecretKey, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === key ? null : current));
+      }, 2000);
+    } catch {
+      // Clipboard API may be blocked in restricted contexts
+    }
+  }
+
   function handleRestart() {
     setStep("EGN");
     setEgn("");
     setOtp("");
     setEnrollmentToken("");
     setIssuedResult(null);
-    setInfoMessage(null);
     setDevOtp(null);
     setErrorMessage(null);
-    setStatusMessage(null);
     setDownloaded(false);
+    setCopiedKey(null);
   }
 
+  const steps: { id: EnrollStep; label: string }[] = [
+    { id: "EGN", label: "Identity" },
+    { id: "OTP", label: "Verify" },
+    { id: "ISSUED", label: "Card Ready" },
+  ];
+
+  const activeStepIndex = steps.findIndex((s) => s.id === step);
+
   return (
-    <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-12">
-      <div className="mb-6">
+    <main className="mx-auto flex min-h-screen max-w-lg flex-col justify-center px-6 py-12">
+      <div className="mb-6 flex items-center justify-between">
         <Link
           href="/"
-          className="text-sm font-medium text-slate-600 transition hover:text-slate-900"
+          className="text-sm font-medium text-[#5B6472] transition hover:text-[#111827]"
         >
-          ← Back to Home
+          Back
+        </Link>
+        <Link
+          href="/login"
+          className="text-sm font-medium text-[#5B6472] transition hover:text-[#1D3E6A]"
+        >
+          Sign In
         </Link>
       </div>
 
-      <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
-        <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">
-          Virtual Smart Card Issuance
-        </p>
-        <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-          Issue Your Bulgarian Virtual ID Card
+      <div className="rounded-2xl border border-[#E2E7EE] bg-white p-8">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#111827]">
+          Enroll Virtual ID Card
         </h1>
-        <p className="mt-2 text-sm text-slate-600">
-          Verify your voter eligibility with a one-time code to generate an
-          Estonian-style Virtual Smart Card with independent ECDSA P-256
-          authentication (PIN1) and signing (PIN2) keypairs.
+        <p className="mt-1.5 text-sm text-[#5B6472]">
+          {step === "EGN" &&
+            "Enter your 10-digit EGN to receive a verification code."}
+          {step === "OTP" &&
+            "Enter the 6-digit verification code to create your card."}
+          {step === "ISSUED" &&
+            "Your card is saved to this browser. Save your PINs and PUK below."}
         </p>
 
-        {/* Step Indicator */}
-        <ol className="mt-6 grid grid-cols-3 gap-2 text-center text-xs font-medium">
-          <li
-            className={`rounded-lg px-2 py-2 ${
-              step === "EGN"
-                ? "bg-emerald-700 text-white"
-                : "bg-emerald-50 text-emerald-800"
-            }`}
-          >
-            1. EGN Check
-          </li>
-          <li
-            className={`rounded-lg px-2 py-2 ${
-              step === "OTP"
-                ? "bg-emerald-700 text-white"
-                : step === "ISSUED"
-                  ? "bg-emerald-50 text-emerald-800"
-                  : "bg-slate-100 text-slate-500"
-            }`}
-          >
-            2. Verify OTP
-          </li>
-          <li
-            className={`rounded-lg px-2 py-2 ${
-              step === "ISSUED"
-                ? "bg-emerald-700 text-white"
-                : "bg-slate-100 text-slate-500"
-            }`}
-          >
-            3. Card &amp; PINs
-          </li>
+        <ol className="mt-6 grid grid-cols-3 gap-2">
+          {steps.map((item, idx) => {
+            const isCurrent = idx === activeStepIndex;
+            const isDone = idx < activeStepIndex;
+            return (
+              <li key={item.id} className="space-y-1.5">
+                <div
+                  className={`h-1 rounded-full ${
+                    isCurrent || isDone ? "bg-[#1D3E6A]" : "bg-[#E2E7EE]"
+                  }`}
+                />
+                <span
+                  className={`block text-xs font-medium ${
+                    isCurrent ? "text-[#111827]" : "text-[#5B6472]"
+                  }`}
+                >
+                  {idx + 1}. {item.label}
+                </span>
+              </li>
+            );
+          })}
         </ol>
 
         {errorMessage && (
           <div
             role="alert"
-            className="mt-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+            className="mt-6 rounded-lg border border-[#F5C6C2] bg-[#FEF3F2] px-4 py-3 text-sm text-[#B42318]"
           >
             {errorMessage}
           </div>
         )}
 
-        {statusMessage && (
-          <div className="mt-5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
-            {statusMessage}
-          </div>
-        )}
-
-        {infoMessage && step === "OTP" && (
-          <div className="mt-5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
-            {infoMessage}
-          </div>
-        )}
-
-        {devOtp && step === "OTP" && (
-          <div
-            data-testid="dev-otp-banner"
-            className="mt-4 rounded-xl border-2 border-dashed border-amber-400 bg-amber-50 p-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-amber-800">
-                  Dev Mode OTP Banner (Local Testing Only)
-                </p>
-                <p className="mt-1 text-xs text-amber-900">
-                  No SMS/email provider is connected locally. Use this 6-digit
-                  code (also printed in the server terminal):
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOtp(devOtp)}
-                className="rounded-md bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-800"
-              >
-                Auto-Fill Code
-              </button>
-            </div>
-            <p className="mt-3 font-mono text-2xl font-bold tracking-[0.35em] text-amber-950">
-              {devOtp}
-            </p>
-          </div>
-        )}
-
         {step === "EGN" && (
-          <form onSubmit={handleRequestOtp} className="mt-6 space-y-4">
+          <form onSubmit={handleRequestOtp} className="mt-6 space-y-5">
             <div>
               <label
                 htmlFor="enroll-egn"
-                className="block text-sm font-medium text-slate-800"
+                className="block text-sm font-medium text-[#111827]"
               >
-                Bulgarian EGN (10 digits)
+                National ID Number (EGN)
               </label>
               <input
                 id="enroll-egn"
@@ -330,192 +288,192 @@ export default function EnrollPage() {
                 onChange={(e) =>
                   setEgn(e.target.value.replace(/\D/g, "").slice(0, 10))
                 }
-                placeholder="e.g. 7803196250"
+                placeholder="10 digits"
                 required
-                className="mt-1.5 block w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-base tracking-widest text-slate-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+                className="mt-2 block w-full rounded-lg border border-[#E2E7EE] bg-white px-4 py-3 font-mono text-base tracking-[0.2em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
               />
-              <p className="mt-1.5 text-xs text-slate-500">
-                Your EGN is validated for checksum and 18+ age strictly in
-                memory, hashed with salted SHA-256, and never persisted in plain
-                text.
-              </p>
             </div>
 
             <button
               type="submit"
               disabled={isLoading || egn.length !== 10}
-              className="w-full rounded-xl bg-emerald-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60"
+              className="w-full rounded-lg bg-[#1D3E6A] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {isLoading ? "Checking Eligibility..." : "Request Verification Code"}
+              {isLoading ? "Checking..." : "Send Verification Code"}
             </button>
           </form>
         )}
 
         {step === "OTP" && (
-          <form onSubmit={handleVerifyOtpAndIssueCard} className="mt-6 space-y-4">
-            <div>
-              <label
-                htmlFor="enroll-otp"
-                className="block text-sm font-medium text-slate-800"
+          <div className="mt-6 space-y-5">
+            {devOtp && (
+              <div
+                data-testid="dev-otp-banner"
+                className="rounded-xl border border-[#C7D6EA] bg-[#EDF2F8] p-4"
               >
-                6-Digit Verification Code
-              </label>
-              <input
-                id="enroll-otp"
-                type="text"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                maxLength={6}
-                value={otp}
-                onChange={(e) =>
-                  setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
-                }
-                placeholder="000000"
-                required
-                className="mt-1.5 block w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-lg tracking-[0.4em] text-slate-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
-              />
-            </div>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-[#1D3E6A]">
+                      Prototype Verification Code
+                    </p>
+                    <p className="mt-1 font-mono text-2xl font-semibold tracking-[0.28em] tabular-nums text-[#111827]">
+                      {devOtp}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOtp(devOtp)}
+                    className="rounded-lg border border-[#C7D6EA] bg-white px-3 py-1.5 text-xs font-medium text-[#1D3E6A] transition hover:bg-[#F6F7F9]"
+                  >
+                    Fill code
+                  </button>
+                </div>
+              </div>
+            )}
 
-            <div className="flex gap-3">
-              <button
-                type="submit"
-                disabled={isLoading || otp.length !== 6}
-                className="flex-1 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isLoading
-                  ? "Generating Smart Card..."
-                  : "Verify Code & Issue Virtual Card"}
-              </button>
-              <button
-                type="button"
-                onClick={handleRestart}
-                disabled={isLoading}
-                className="rounded-xl border border-slate-300 px-4 py-3 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
-              >
-                Start Over
-              </button>
-            </div>
-          </form>
+            <form onSubmit={handleVerifyOtpAndIssueCard} className="space-y-5">
+              <div>
+                <label
+                  htmlFor="enroll-otp"
+                  className="block text-sm font-medium text-[#111827]"
+                >
+                  Verification Code
+                </label>
+                <input
+                  id="enroll-otp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={otp}
+                  onChange={(e) =>
+                    setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  placeholder="6 digits"
+                  required
+                  className="mt-2 block w-full rounded-lg border border-[#E2E7EE] bg-white px-4 py-3 font-mono text-lg tracking-[0.35em] tabular-nums text-[#111827] outline-none transition placeholder:font-sans placeholder:text-sm placeholder:tracking-normal placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:ring-2 focus:ring-[#1D3E6A]/15"
+                />
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  type="submit"
+                  disabled={isLoading || otp.length !== 6}
+                  className="flex-1 rounded-lg bg-[#1D3E6A] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isLoading ? "Creating card..." : "Verify Code"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRestart}
+                  disabled={isLoading}
+                  className="rounded-lg border border-[#E2E7EE] bg-white px-4 py-3 text-sm font-medium text-[#5B6472] transition hover:bg-[#F6F7F9] hover:text-[#111827]"
+                >
+                  Start Over
+                </button>
+              </div>
+            </form>
+          </div>
         )}
 
         {step === "ISSUED" && issuedResult && (
           <div className="mt-6 space-y-6">
-            {/* Visual Bulgarian Smart Card */}
-            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-slate-900 via-emerald-950 to-slate-900 p-6 text-white shadow-lg">
+            {/* Visual Virtual ID Card */}
+            <div className="rounded-xl bg-[#1D3E6A] p-6 text-white">
               <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-emerald-300">
-                    Republic of Bulgaria • Virtual eID
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white/70">
+                    Virtual ID Card
                   </p>
-                  <p className="mt-1 text-lg font-bold tracking-tight">
+                  <p className="mt-1 truncate text-lg font-semibold">
                     {issuedResult.card.holderName}
                   </p>
                 </div>
-                <div className="flex h-10 w-13 items-center justify-center rounded-lg border border-amber-300/60 bg-amber-400/20 font-mono text-[10px] font-bold text-amber-200">
-                  CHIP
-                </div>
+                <span className="shrink-0 rounded-full bg-white/15 px-2.5 py-1 text-xs font-medium text-white">
+                  Saved to browser
+                </span>
               </div>
 
-              <div className="mt-6 flex flex-wrap items-end justify-between gap-4">
+              <div className="mt-8 flex flex-wrap items-end justify-between gap-3 border-t border-white/15 pt-4">
                 <div>
-                  <p className="text-[10px] uppercase tracking-widest text-slate-400">
-                    Card Number
-                  </p>
-                  <p className="mt-0.5 font-mono text-xl font-bold tracking-wider text-white">
+                  <p className="text-xs text-white/70">Card number</p>
+                  <p className="mt-0.5 font-mono text-lg font-semibold tracking-wider tabular-nums">
                     {issuedResult.card.cardNumber}
                   </p>
                 </div>
-                <div className="text-right">
-                  <p className="text-[10px] uppercase tracking-widest text-slate-400">
-                    Key Suite
-                  </p>
-                  <p className="mt-0.5 font-mono text-xs text-emerald-300">
-                    ECDSA P-256 (Auth + Sign)
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadCard}
+                  className="rounded-lg bg-white px-3.5 py-2 text-xs font-medium text-[#1D3E6A] transition hover:bg-[#EDF2F8]"
+                >
+                  {downloaded ? "Downloaded .eid" : "Download .eid"}
+                </button>
               </div>
             </div>
 
-            {/* One-Time PIN Envelope */}
-            <div
-              data-testid="pin-envelope"
-              className="rounded-xl border-2 border-amber-300 bg-amber-50 p-5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-bold uppercase tracking-wide text-amber-950">
-                  One-Time Security Envelope — Save These Codes Now
-                </h2>
-                <span className="rounded-full bg-amber-200 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
-                  Shown Once
-                </span>
-              </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-amber-900">
-                Only salted SHA-256 hashes are stored on the server, and these
-                codes are <strong>NOT</strong> saved in your browser or `.eid`
-                card file. Write them down before leaving this page.
+            {/* PIN1, PIN2, PUK side-by-side with copy buttons */}
+            <div data-testid="pin-envelope" className="space-y-2.5">
+              <p className="text-sm font-medium text-[#111827]">
+                Save your codes now. They are shown only once.
               </p>
-
-              <div className="mt-4 grid gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-amber-200 bg-white p-3.5 text-center">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                    PIN1 (Login)
-                  </p>
-                  <p className="mt-1 font-mono text-2xl font-bold tracking-[0.25em] text-slate-900 select-all">
-                    {issuedResult.pin1}
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-500">4 digits</p>
-                </div>
-
-                <div className="rounded-xl border border-amber-200 bg-white p-3.5 text-center">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                    PIN2 (Vote Sign)
-                  </p>
-                  <p className="mt-1 font-mono text-2xl font-bold tracking-[0.2em] text-slate-900 select-all">
-                    {issuedResult.pin2}
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-500">5 digits</p>
-                </div>
-
-                <div className="rounded-xl border border-amber-200 bg-white p-3.5 text-center">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                    PUK (Unlock)
-                  </p>
-                  <p className="mt-1 font-mono text-xl font-bold tracking-[0.12em] text-slate-900 select-all">
-                    {issuedResult.puk}
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-500">8 digits</p>
-                </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      key: "pin1" as const,
+                      label: "PIN1",
+                      hint: "Sign in",
+                      value: issuedResult.pin1,
+                    },
+                    {
+                      key: "pin2" as const,
+                      label: "PIN2",
+                      hint: "Cast vote",
+                      value: issuedResult.pin2,
+                    },
+                    {
+                      key: "puk" as const,
+                      label: "PUK",
+                      hint: "Unlock card",
+                      value: issuedResult.puk,
+                    },
+                  ] as const
+                ).map((item) => (
+                  <div
+                    key={item.key}
+                    className="flex flex-col justify-between rounded-xl border border-[#E2E7EE] bg-[#F6F7F9] p-3.5"
+                  >
+                    <div>
+                      <div className="flex items-baseline justify-between gap-1">
+                        <span className="text-xs font-semibold text-[#111827]">
+                          {item.label}
+                        </span>
+                        <span className="text-xs text-[#5B6472]">
+                          {item.hint}
+                        </span>
+                      </div>
+                      <p className="mt-2 font-mono text-lg font-semibold tracking-wider tabular-nums text-[#111827] select-all">
+                        {item.value}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopySecret(item.key, item.value)}
+                      className="mt-3 w-full rounded-md border border-[#E2E7EE] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] transition hover:bg-[#EDF2F8] hover:border-[#C7D6EA]"
+                    >
+                      {copiedKey === item.key ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
 
-            {/* Browser Save Confirmation + Download Button */}
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-              Your Virtual ID Card (
-              <span className="font-mono font-semibold">
-                {issuedResult.card.cardNumber}
-              </span>
-              ) has been automatically saved to this browser&apos;s storage. Download
-              a backup <span className="font-mono">.eid</span> file to use it on
-              another device or after clearing browser data.
-            </div>
-
-            <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={handleDownloadCard}
-                className="flex-1 rounded-xl border border-emerald-700 bg-white px-4 py-3 text-sm font-semibold text-emerald-800 transition hover:bg-emerald-50"
-              >
-                {downloaded
-                  ? `Downloaded ${issuedResult.card.cardNumber}.eid ✓`
-                  : `Download Virtual Card (${issuedResult.card.cardNumber}.eid)`}
-              </button>
-              <Link
-                href="/login"
-                className="flex-1 rounded-xl bg-sky-700 px-4 py-3 text-center text-sm font-semibold text-white transition hover:bg-sky-800"
-              >
-                Proceed to Card Tap Login →
-              </Link>
-            </div>
+            <Link
+              href="/login"
+              className="flex w-full items-center justify-center rounded-lg bg-[#1D3E6A] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#163154] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D3E6A]"
+            >
+              Sign In
+            </Link>
           </div>
         )}
       </div>

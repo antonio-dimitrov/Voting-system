@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 
 interface OptionPreview {
   id: string;
@@ -19,50 +20,134 @@ interface ElectionResultView {
   id: string;
   title: string;
   electionType: string;
-  maxSelections: number;
-  electionDate: string;
-  startTime: string;
   endTime: string;
+  startTime: string;
   status: "SETUP" | "ACTIVE" | "CLOSED" | "PUBLISHED";
-  decreeNumber: string | null;
-  publishedAt: string | null;
-  turnout: {
-    eligibleCount: number;
-    votedCount: number;
-    ballotBoxCount: number;
-    turnoutPercent: number;
-  };
   tally: {
     totalTalliedBallots: number;
     invalidBallotsCount: number;
     auditChainVerified: boolean;
     options: PublishedOptionResult[];
   } | null;
-  optionsPreview: OptionPreview[];
 }
 
 interface ResultsApiResponse {
   serverTime: string;
-  auditChain: {
-    valid: boolean;
-    totalEvents: number;
-    latestRowHash: string | null;
-    brokenAtId: string | null;
-    reason: string | null;
-  };
   elections: ElectionResultView[];
 }
 
 interface ReceiptVerificationResponse {
   found: boolean;
   receiptHash: string;
-  electionId?: string;
   electionTitle?: string;
-  electionType?: string;
-  electionStatus?: string;
   includedInOfficialTally?: boolean;
-  publishedAt?: string | null;
   error?: string;
+}
+
+interface DonutDatum {
+  name: string;
+  subtitle: string | null;
+  value: number;
+  percent: number;
+  fill: string;
+  isEmptyPlaceholder?: boolean;
+}
+
+const VOTE_TYPE_LABELS: Record<string, string> = {
+  PRESIDENTIAL: "Presidential",
+  PARLIAMENTARY: "Parliamentary",
+  REFERENDUM: "Referendum",
+  LOCAL: "Local",
+};
+
+const SLICE_COLORS = [
+  "#1D3E6A",
+  "#4A749E",
+  "#2E7D6B",
+  "#7B6D9D",
+  "#B8864B",
+  "#5E7B8C",
+  "#A46B5E",
+];
+const NONE_OF_ABOVE_COLOR = "#94A3B8";
+const EMPTY_RING_COLOR = "#E2E7EE";
+
+function formatEndTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function buildChartData(
+  options: PublishedOptionResult[],
+  totalTallied: number
+): { legendItems: DonutDatum[]; chartData: DonutDatum[] } {
+  let colorIndex = 0;
+  const legendItems: DonutDatum[] = options.map((opt) => {
+    const fill = opt.isNoneOfAbove
+      ? NONE_OF_ABOVE_COLOR
+      : SLICE_COLORS[colorIndex++ % SLICE_COLORS.length];
+    return {
+      name: opt.title,
+      subtitle: opt.subtitleOrParty,
+      value: opt.certifiedVoteCount,
+      percent: opt.votePercent,
+      fill,
+    };
+  });
+
+  if (totalTallied <= 0) {
+    return {
+      legendItems,
+      chartData: [
+        {
+          name: "No votes cast",
+          subtitle: null,
+          value: 1,
+          percent: 0,
+          fill: EMPTY_RING_COLOR,
+          isEmptyPlaceholder: true,
+        },
+      ],
+    };
+  }
+
+  return {
+    legendItems,
+    chartData: legendItems.filter((item) => item.value > 0),
+  };
+}
+
+interface CustomTooltipProps {
+  active?: boolean;
+  payload?: Array<{ payload: DonutDatum }>;
+}
+
+function DonutTooltip({ active, payload }: CustomTooltipProps) {
+  if (!active || !payload || payload.length === 0) {
+    return null;
+  }
+
+  const item = payload[0].payload;
+  if (item.isEmptyPlaceholder) {
+    return null;
+  }
+
+  return (
+    <div className="rounded-lg border border-[#E2E7EE] bg-white px-3 py-2 text-xs shadow-sm">
+      <p className="font-semibold text-[#111827]">{item.name}</p>
+      <p className="mt-0.5 tabular-nums text-[#5B6472]">
+        {item.value.toLocaleString()} vote{item.value === 1 ? "" : "s"} (
+        {item.percent.toFixed(1)}%)
+      </p>
+    </div>
+  );
 }
 
 export function PublicResultsClient() {
@@ -70,22 +155,11 @@ export function PublicResultsClient() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Receipt verifier state
   const [receiptInput, setReceiptInput] = useState("");
   const [verifyingReceipt, setVerifyingReceipt] = useState(false);
   const [receiptResult, setReceiptResult] =
     useState<ReceiptVerificationResponse | null>(null);
   const [receiptError, setReceiptError] = useState<string | null>(null);
-
-  // Per-election offline private-key tally state
-  const [tallyingId, setTallyingId] = useState<string | null>(null);
-  const [tallyErrorById, setTallyErrorById] = useState<Record<string, string>>(
-    {}
-  );
-  const [tallySuccessById, setTallySuccessById] = useState<
-    Record<string, string>
-  >({});
-  const [dragOverId, setDragOverId] = useState<string | null>(null);
 
   const fetchResults = useCallback(async (silent = false) => {
     if (!silent) {
@@ -97,14 +171,14 @@ export function PublicResultsClient() {
         cache: "no-store",
       });
       if (!res.ok) {
-        throw new Error("Unable to load public election results.");
+        throw new Error("Unable to load results right now.");
       }
       const json = (await res.json()) as ResultsApiResponse;
       setData(json);
       setLoadError(null);
     } catch (err) {
       setLoadError(
-        err instanceof Error ? err.message : "Failed to load results."
+        err instanceof Error ? err.message : "Unable to load results right now."
       );
     } finally {
       if (!silent) {
@@ -115,7 +189,6 @@ export function PublicResultsClient() {
 
   useEffect(() => {
     void fetchResults(false);
-    // Automatically refresh every 10 seconds so SETUP -> ACTIVE -> CLOSED transitions show live
     const interval = window.setInterval(() => {
       void fetchResults(true);
     }, 10_000);
@@ -129,9 +202,7 @@ export function PublicResultsClient() {
 
     const cleaned = receiptInput.trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(cleaned)) {
-      setReceiptError(
-        "Please enter a valid 64-character hexadecimal SHA-256 receipt hash."
-      );
+      setReceiptError("Enter a valid 64-character receipt code.");
       return;
     }
 
@@ -143,513 +214,237 @@ export function PublicResultsClient() {
       );
       const json = (await res.json()) as ReceiptVerificationResponse;
       if (!res.ok) {
-        setReceiptError(json.error ?? "Receipt verification failed.");
+        setReceiptError(json.error ?? "Unable to verify receipt code.");
         return;
       }
       setReceiptResult(json);
     } catch {
-      setReceiptError("Network error while verifying receipt hash.");
+      setReceiptError("Unable to reach the server. Try again.");
     } finally {
       setVerifyingReceipt(false);
     }
   }
 
-  async function handleUploadPrivateKeyFile(electionId: string, file: File) {
-    setTallyErrorById((prev) => {
-      const next = { ...prev };
-      delete next[electionId];
-      return next;
-    });
-    setTallySuccessById((prev) => {
-      const next = { ...prev };
-      delete next[electionId];
-      return next;
-    });
-    setTallyingId(electionId);
-
-    try {
-      const formData = new FormData();
-      formData.append("privateKey", file);
-
-      const res = await fetch(`/api/elections/${electionId}/tally`, {
-        method: "POST",
-        body: formData,
-      });
-
-      const json = (await res.json()) as {
-        published?: boolean;
-        totalTalliedBallots?: number;
-        auditChainRowsVerified?: number;
-        error?: string;
-      };
-
-      if (!res.ok || !json.published) {
-        throw new Error(
-          json.error ?? "Offline private-key tally certification failed."
-        );
-      }
-
-      setTallySuccessById((prev) => ({
-        ...prev,
-        [electionId]: `Certified & published ${json.totalTalliedBallots ?? 0} decrypted ballot(s); verified ${json.auditChainRowsVerified ?? 0} hash-chained audit events. Private key discarded.`,
-      }));
-
-      await fetchResults(true);
-    } catch (err) {
-      setTallyErrorById((prev) => ({
-        ...prev,
-        [electionId]:
-          err instanceof Error
-            ? err.message
-            : "Error while decrypting and publishing tally.",
-      }));
-    } finally {
-      setTallyingId(null);
-    }
-  }
+  const serverTimeMs = data ? new Date(data.serverTime).getTime() : Date.now();
 
   return (
-    <div className="mt-8 space-y-8">
-      {/* Global Audit-Chain Integrity Banner */}
-      {data && (
-        <section
-          data-testid="audit-chain-banner"
-          className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl border p-5 ${
-            data.auditChain.valid
-              ? "border-emerald-200 bg-emerald-50/80"
-              : "border-red-300 bg-red-50"
-          }`}
-        >
-          <div className="flex items-start gap-3">
-            <span
-              className={`mt-0.5 inline-flex h-7 w-7 items-center justify-center rounded-full text-sm font-bold ${
-                data.auditChain.valid
-                  ? "bg-emerald-700 text-white"
-                  : "bg-red-700 text-white"
-              }`}
-            >
-              {data.auditChain.valid ? "✓" : "!"}
-            </span>
-            <div>
-              <h2
-                className={`text-sm font-bold uppercase tracking-wide ${
-                  data.auditChain.valid ? "text-emerald-950" : "text-red-950"
-                }`}
-              >
-                {data.auditChain.valid
-                  ? "SHA-256 Audit Chain Verified & Intact"
-                  : `Audit Chain Integrity Alert (Broken at Entry #${data.auditChain.brokenAtId ?? "?"})`}
-              </h2>
-              <p
-                className={`mt-0.5 text-xs ${
-                  data.auditChain.valid ? "text-emerald-800" : "text-red-800"
-                }`}
-              >
-                {data.auditChain.totalEvents} append-only audit events verified
-                {data.auditChain.latestRowHash
-                  ? ` • Head Hash: ${data.auditChain.latestRowHash.slice(0, 16)}…`
-                  : ""}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void fetchResults(false)}
-            className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
-          >
-            Refresh Status
-          </button>
-        </section>
-      )}
-
-      {/* Receipt Inclusion Verifier Search Bar */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
-        <h2 className="text-base font-bold text-slate-900">
-          Verify Your Ballot Receipt Inclusion
-        </h2>
-        <p className="mt-1 text-xs text-slate-600">
-          Enter your 64-character SHA-256{" "}
-          <span className="font-mono font-semibold">receipt_hash</span> to
-          confirm your anonymous encrypted ballot is recorded in the ballot box
-          and included in the official tally. Your candidate choice is never
-          revealed.
-        </p>
-
-        <form
-          onSubmit={handleVerifyReceipt}
-          className="mt-4 flex flex-col gap-3 sm:flex-row"
-        >
-          <input
-            type="text"
-            value={receiptInput}
-            onChange={(e) => setReceiptInput(e.target.value)}
-            placeholder="Paste 64-character hex receipt_hash..."
-            aria-label="Receipt hash"
-            className="flex-1 rounded-xl border border-slate-300 px-4 py-2.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-600 focus:ring-2 focus:ring-sky-600/20"
-          />
-          <button
-            type="submit"
-            disabled={verifyingReceipt || receiptInput.trim().length === 0}
-            className="rounded-xl bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {verifyingReceipt ? "Verifying..." : "Verify Receipt"}
-          </button>
-        </form>
-
-        {receiptError && (
-          <div
-            role="alert"
-            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
-          >
-            {receiptError}
-          </div>
-        )}
-
-        {receiptResult && (
-          <div
-            data-testid="receipt-verification-result"
-            className={`mt-4 rounded-xl border p-4 text-xs ${
-              receiptResult.found
-                ? "border-emerald-200 bg-emerald-50 text-emerald-950"
-                : "border-amber-200 bg-amber-50 text-amber-950"
-            }`}
-          >
-            {receiptResult.found ? (
-              <div className="space-y-1">
-                <p className="font-bold">
-                  ✓ Receipt Found in Official Ballot Box
-                </p>
-                <p>
-                  Election: <strong>{receiptResult.electionTitle}</strong> (
-                  {receiptResult.electionType})
-                </p>
-                <p>
-                  Status:{" "}
-                  <span className="font-mono font-semibold">
-                    {receiptResult.electionStatus}
-                  </span>{" "}
-                  •{" "}
-                  {receiptResult.includedInOfficialTally
-                    ? "Included in the certified PUBLISHED official tally."
-                    : "Sealed in the encrypted ballot box awaiting close & offline tally."}
-                </p>
-              </div>
-            ) : (
-              <p className="font-semibold">
-                No ballot with receipt hash{" "}
-                <span className="font-mono">
-                  {receiptResult.receiptHash.slice(0, 16)}…
-                </span>{" "}
-                was found in the ballot box.
-              </p>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* Elections List */}
+    <div className="space-y-6">
       {loading && !data && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-          Synchronizing time-driven election lifecycles and verifying audit
-          chain...
+        <div className="rounded-2xl border border-[#E2E7EE] bg-white p-10 text-center text-sm text-[#5B6472]">
+          Loading results...
         </div>
       )}
 
       {loadError && (
         <div
           role="alert"
-          className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-800"
+          className="rounded-2xl border border-[#F5C6C2] bg-[#FEF3F2] p-5 text-sm text-[#B42318]"
         >
           {loadError}
         </div>
       )}
 
-      {data && (
+      {data && data.elections.length === 0 && (
+        <div className="rounded-2xl border border-[#E2E7EE] bg-white p-10 text-center text-sm text-[#5B6472]">
+          No votes are available yet.
+        </div>
+      )}
+
+      {data && data.elections.length > 0 && (
         <section className="space-y-6">
           {data.elections.map((election) => {
-            const tallyError = tallyErrorById[election.id];
-            const tallySuccess = tallySuccessById[election.id];
-            const isTallying = tallyingId === election.id;
-            const maxVotes =
-              election.tally && election.tally.options.length > 0
-                ? Math.max(
-                    ...election.tally.options.map((o) => o.certifiedVoteCount)
-                  )
-                : 0;
+            const typeLabel =
+              VOTE_TYPE_LABELS[election.electionType] ?? election.electionType;
+            const endTimeMs = new Date(election.endTime).getTime();
+            const isBeforeEndTime =
+              election.status === "ACTIVE" ||
+              election.status === "SETUP" ||
+              endTimeMs > serverTimeMs;
+
+            // Before end time: never show live counts
+            if (isBeforeEndTime && election.status !== "PUBLISHED") {
+              return (
+                <article
+                  key={election.id}
+                  className="rounded-2xl border border-[#E2E7EE] bg-white p-6 sm:p-8"
+                >
+                  <span className="inline-block rounded-full bg-[#EDF2F8] px-2.5 py-0.5 text-xs font-medium text-[#1D3E6A]">
+                    {typeLabel}
+                  </span>
+                  <h2 className="mt-2.5 text-xl font-semibold text-[#111827]">
+                    {election.title}
+                  </h2>
+                  <p className="mt-4 rounded-xl bg-[#F6F7F9] px-4 py-3.5 text-sm text-[#5B6472]">
+                    {election.status === "SETUP"
+                      ? `Voting opens at ${formatEndTime(election.startTime)}. Final results will appear after ${formatEndTime(election.endTime)}.`
+                      : `Voting is open. Final results will appear after ${formatEndTime(election.endTime)}.`}
+                  </p>
+                </article>
+              );
+            }
+
+            // Closed, waiting for tally unlock
+            if (election.status === "CLOSED" || !election.tally) {
+              return (
+                <article
+                  key={election.id}
+                  className="rounded-2xl border border-[#E2E7EE] bg-white p-6 sm:p-8"
+                >
+                  <span className="inline-block rounded-full bg-[#F6F7F9] px-2.5 py-0.5 text-xs font-medium text-[#5B6472]">
+                    {typeLabel}
+                  </span>
+                  <h2 className="mt-2.5 text-xl font-semibold text-[#111827]">
+                    {election.title}
+                  </h2>
+                  <p className="mt-4 rounded-xl bg-[#F6F7F9] px-4 py-3.5 text-sm text-[#5B6472]">
+                    Voting has closed. Final results will appear once certified.
+                  </p>
+                </article>
+              );
+            }
+
+            // Published: Donut chart with centered total votes and legend
+            const totalVotes = election.tally.totalTalliedBallots;
+            const { legendItems, chartData } = buildChartData(
+              election.tally.options,
+              totalVotes
+            );
 
             return (
               <article
                 key={election.id}
-                className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs"
+                className="rounded-2xl border border-[#E2E7EE] bg-white p-6 sm:p-8"
               >
-                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
-                          election.status === "ACTIVE"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : election.status === "CLOSED"
-                              ? "bg-amber-100 text-amber-800"
-                              : election.status === "PUBLISHED"
-                                ? "bg-sky-100 text-sky-800"
-                                : "bg-slate-100 text-slate-700"
-                        }`}
-                      >
-                        {election.status}
-                      </span>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
-                        {election.electionType}
-                      </span>
-                      {election.decreeNumber && (
-                        <span className="font-mono text-xs text-slate-500">
-                          Decree: {election.decreeNumber}
-                        </span>
-                      )}
-                    </div>
-                    <h3 className="mt-2 text-xl font-bold text-slate-900">
-                      {election.title}
-                    </h3>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      Voting Window:{" "}
-                      {new Date(election.startTime).toLocaleString()} →{" "}
-                      {new Date(election.endTime).toLocaleString()}
-                    </p>
-                  </div>
-
-                  {election.status === "PUBLISHED" &&
-                    election.tally?.auditChainVerified && (
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-900">
-                        ✓ Certified &amp; Audit-Chain Verified
-                      </span>
-                    )}
+                <div>
+                  <span className="inline-block rounded-full bg-[#ECF6F1] px-2.5 py-0.5 text-xs font-medium text-[#1E6B4B]">
+                    {typeLabel}
+                  </span>
+                  <h2 className="mt-2.5 text-xl font-semibold text-[#111827]">
+                    {election.title}
+                  </h2>
                 </div>
 
-                {/* Live Aggregate Turnout Stats (Always Safe under Invariant #5) */}
-                <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Voter Turnout
-                    </p>
-                    <p className="mt-1 text-2xl font-bold text-slate-900">
-                      {election.turnout.turnoutPercent.toFixed(1)}%
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {election.turnout.votedCount} of{" "}
-                      {election.turnout.eligibleCount} eligible citizens
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Encrypted Ballots Sealed
-                    </p>
-                    <p className="mt-1 text-2xl font-bold text-slate-900">
-                      {election.turnout.ballotBoxCount}
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      Anonymous RSA-OAEP ciphertexts
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Tally Status
-                    </p>
-                    <p className="mt-1 text-sm font-bold text-slate-900">
-                      {election.status === "PUBLISHED"
-                        ? "Official Results Published"
-                        : election.status === "CLOSED"
-                          ? "Awaiting Offline CIK Key"
-                          : election.status === "ACTIVE"
-                            ? "Sealed — Voting In Progress"
-                            : "Scheduled — Not Yet Open"}
-                    </p>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      {election.publishedAt
-                        ? `Certified ${new Date(election.publishedAt).toLocaleString()}`
-                        : "Zero interim option leakage"}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Turnout Progress Bar */}
-                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                  <div
-                    className="h-full rounded-full bg-emerald-600 transition-all"
-                    style={{
-                      width: `${Math.min(100, election.turnout.turnoutPercent)}%`,
-                    }}
-                  />
-                </div>
-
-                {/* SETUP / ACTIVE: Strictly hide option counts (Core Security Invariant #5) */}
-                {(election.status === "SETUP" ||
-                  election.status === "ACTIVE") && (
-                  <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/80 p-4 text-xs text-slate-700">
-                    <strong>Zero Interim Tally Leakage (Invariant #5):</strong>{" "}
-                    Per-option vote totals remain cryptographically encrypted
-                    under the offline election keypair and cannot be decrypted
-                    until{" "}
-                    <span className="font-mono font-semibold">
-                      {new Date(election.endTime).toLocaleString()}
-                    </span>
-                    .
-                  </div>
-                )}
-
-                {/* CLOSED: Upload Offline CIK Private Key (.pem) Dropzone */}
-                {election.status === "CLOSED" && (
-                  <div className="mt-5">
-                    {tallyError && (
-                      <div
-                        role="alert"
-                        className="mb-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
-                      >
-                        {tallyError}
-                      </div>
-                    )}
-
-                    <div
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setDragOverId(election.id);
-                      }}
-                      onDragLeave={() => setDragOverId(null)}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setDragOverId(null);
-                        const file = e.dataTransfer.files?.[0];
-                        if (file) {
-                          void handleUploadPrivateKeyFile(election.id, file);
-                        }
-                      }}
-                      className={`rounded-xl border-2 border-dashed p-6 text-center transition ${
-                        dragOverId === election.id
-                          ? "border-amber-600 bg-amber-50"
-                          : "border-amber-300 bg-amber-50/50"
-                      }`}
-                    >
-                      <p className="text-sm font-bold text-amber-950">
-                        Upload Offline CIK Private Key (.pem) to Certify &amp;
-                        Publish
-                      </p>
-                      <p className="mt-1 text-xs text-amber-900">
-                        Drop{" "}
-                        <span className="font-mono font-semibold">
-                          election_{election.id}_private.pem
-                        </span>{" "}
-                        here or choose the file. Ballots are decrypted strictly
-                        in memory, the SHA-256 audit chain is verified, and the
-                        private key is discarded immediately.
-                      </p>
-                      <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-xl bg-amber-700 px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-amber-800">
-                        {isTallying
-                          ? "Decrypting Ballots & Verifying Audit Chain..."
-                          : "Select Offline Private Key (.pem)"}
-                        <input
-                          type="file"
-                          accept=".pem,application/x-pem-file,text/plain"
-                          disabled={isTallying}
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (file) {
-                              void handleUploadPrivateKeyFile(
-                                election.id,
-                                file
-                              );
-                            }
-                            e.target.value = "";
-                          }}
-                          className="hidden"
+                <div className="mt-8 grid items-center gap-8 md:grid-cols-2">
+                  {/* Responsive Donut Chart */}
+                  <div className="relative mx-auto h-64 w-64 max-w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={chartData}
+                          dataKey="value"
+                          nameKey="name"
+                          cx="50%"
+                          cy="50%"
+                          innerRadius="64%"
+                          outerRadius="88%"
+                          paddingAngle={totalVotes > 0 && chartData.length > 1 ? 2 : 0}
+                          stroke="#FFFFFF"
+                          strokeWidth={2}
+                          isAnimationActive={false}
                         />
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                {tallySuccess && (
-                  <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900">
-                    {tallySuccess}
-                  </div>
-                )}
-
-                {/* PUBLISHED: Certified Option Vote Totals */}
-                {election.status === "PUBLISHED" && election.tally && (
-                  <div className="mt-6 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h4 className="text-sm font-bold uppercase tracking-wide text-slate-900">
-                        Certified Final Results
-                      </h4>
-                      <span className="text-xs text-slate-500">
-                        {election.tally.totalTalliedBallots} valid ballot
-                        {election.tally.totalTalliedBallots === 1 ? "" : "s"}
-                        {election.tally.invalidBallotsCount > 0
-                          ? ` • ${election.tally.invalidBallotsCount} invalid`
-                          : ""}
+                        <Tooltip content={<DonutTooltip />} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                      <span className="text-3xl font-semibold tabular-nums text-[#111827]">
+                        {totalVotes.toLocaleString()}
+                      </span>
+                      <span className="mt-0.5 text-xs text-[#5B6472]">
+                        Total votes
                       </span>
                     </div>
-
-                    <div className="space-y-2.5">
-                      {election.tally.options.map((opt) => {
-                        const isLeader =
-                          maxVotes > 0 && opt.certifiedVoteCount === maxVotes;
-                        return (
-                          <div
-                            key={opt.id}
-                            className={`rounded-xl border p-4 ${
-                              isLeader
-                                ? "border-emerald-300 bg-emerald-50/50"
-                                : "border-slate-200 bg-white"
-                            }`}
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2.5">
-                                <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-md bg-slate-900 px-1.5 font-mono text-xs font-bold text-white">
-                                  {opt.optionNumber}
-                                </span>
-                                <div>
-                                  <span className="text-sm font-semibold text-slate-900">
-                                    {opt.title}
-                                  </span>
-                                  {opt.subtitleOrParty && (
-                                    <span className="ml-2 text-xs text-slate-500">
-                                      ({opt.subtitleOrParty})
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-
-                              <div className="text-right font-mono text-sm font-bold text-slate-900">
-                                {opt.certifiedVoteCount}{" "}
-                                <span className="text-xs font-normal text-slate-500">
-                                  ({opt.votePercent.toFixed(1)}%)
-                                </span>
-                              </div>
-                            </div>
-
-                            <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                              <div
-                                className={`h-full rounded-full ${
-                                  isLeader ? "bg-emerald-600" : "bg-sky-600"
-                                }`}
-                                style={{
-                                  width: `${Math.min(100, opt.votePercent)}%`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
                   </div>
-                )}
+
+                  {/* Clean Legend List */}
+                  <ul className="space-y-3">
+                    {legendItems.map((item) => (
+                      <li
+                        key={item.name}
+                        className="flex items-center justify-between gap-4 border-b border-[#F1F5F9] pb-3 last:border-b-0 last:pb-0"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <span
+                            className="h-3 w-3 shrink-0 rounded-full"
+                            style={{ backgroundColor: item.fill }}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium text-[#111827]">
+                              {item.name}
+                            </p>
+                            {item.subtitle && (
+                              <p className="truncate text-xs text-[#5B6472]">
+                                {item.subtitle}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <p className="text-sm font-semibold tabular-nums text-[#111827]">
+                            {item.percent.toFixed(1)}%
+                          </p>
+                          <p className="text-xs tabular-nums text-[#5B6472]">
+                            {item.value.toLocaleString()}
+                          </p>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               </article>
             );
           })}
         </section>
       )}
+
+      {/* Compact, Unobtrusive Receipt Verifier Bar */}
+      <section className="rounded-xl border border-[#E2E7EE] bg-white px-4 py-3.5">
+        <form
+          onSubmit={handleVerifyReceipt}
+          className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
+        >
+          <label
+            htmlFor="receipt-verify-input"
+            className="shrink-0 text-xs font-medium text-[#5B6472]"
+          >
+            Verify receipt
+          </label>
+          <input
+            id="receipt-verify-input"
+            type="text"
+            value={receiptInput}
+            onChange={(e) => setReceiptInput(e.target.value)}
+            placeholder="Paste optional 64-character receipt code"
+            className="min-w-0 flex-1 rounded-lg border border-[#E2E7EE] bg-[#F6F7F9] px-3 py-1.5 font-mono text-xs text-[#111827] outline-none transition placeholder:font-sans placeholder:text-[#9CA3AF] focus:border-[#1D3E6A] focus:bg-white"
+          />
+          <button
+            type="submit"
+            disabled={verifyingReceipt || receiptInput.trim().length === 0}
+            className="shrink-0 rounded-lg border border-[#E2E7EE] bg-white px-3.5 py-1.5 text-xs font-medium text-[#111827] transition hover:bg-[#EDF2F8] hover:border-[#C7D6EA] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {verifyingReceipt ? "Checking..." : "Verify"}
+          </button>
+        </form>
+
+        {receiptError && (
+          <p role="alert" className="mt-2.5 text-xs text-[#B42318]">
+            {receiptError}
+          </p>
+        )}
+
+        {receiptResult && (
+          <p
+            data-testid="receipt-verification-result"
+            className={`mt-2.5 text-xs font-medium ${
+              receiptResult.found ? "text-[#1E6B4B]" : "text-[#5B6472]"
+            }`}
+          >
+            {receiptResult.found
+              ? `Receipt recorded${receiptResult.electionTitle ? ` for ${receiptResult.electionTitle}` : ""}${receiptResult.includedInOfficialTally ? " and included in the final tally." : "."}`
+              : "No matching receipt was found."}
+          </p>
+        )}
+      </section>
     </div>
   );
 }

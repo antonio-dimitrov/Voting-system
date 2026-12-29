@@ -43,6 +43,11 @@ model Election {
   end_time                  DateTime
   status                    ElectionStatus @default(SETUP)
   public_key_pem            String         @db.Text
+  encrypted_private_key     String?        @db.Text
+  key_iv                    String?        @db.VarChar(64)
+  key_auth_tag              String?        @db.VarChar(64)
+  threshold_k               Int            @default(3)
+  total_shares_n            Int            @default(5)
   decree_number             String?        @unique
   decree_hash               String?        @unique
   published_at              DateTime?

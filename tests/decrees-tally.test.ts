@@ -1,8 +1,16 @@
 import { ElectionStatus, ElectionType } from "@prisma-ballot/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { AUDIT_GENESIS_HASH, computeAuditRowHash } from "../apps/ballot-box/lib/audit";
+import {
+  AUDIT_GENESIS_HASH,
+  computeAuditRowHash,
+} from "../apps/ballot-box/lib/audit";
 import { encryptBallotChoice } from "@evoting/shared-crypto/rsa-oaep";
-import { generateElectionKeyPair } from "@evoting/shared-crypto/election-keys";
+import {
+  encryptAndSplitElectionPrivateKey,
+  generateElectionKeyPair,
+  reconstructAndDecryptElectionPrivateKey,
+  type TrusteeSharePayload,
+} from "@evoting/shared-crypto/election-keys";
 import {
   signTestDecreePayload,
   validateDecreePayload,
@@ -42,6 +50,7 @@ import { POST as tallyElectionRoute } from "../apps/ballot-box/app/api/elections
 import { GET as verifyReceiptRoute } from "../apps/ballot-box/app/api/results/verify-receipt/route";
 
 const ELECTION_ID = "33333333-3333-4333-8333-333333333333";
+const OTHER_ELECTION_ID = "55555555-5555-4555-8555-555555555555";
 const OPT_1_ID = "44444444-4444-4444-8444-444444444441";
 const OPT_2_ID = "44444444-4444-4444-8444-444444444442";
 
@@ -95,9 +104,88 @@ function buildSampleDecreePayload(): ElectionDecreePayload {
   };
 }
 
-describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key Tally", () => {
+function makeSharePayloads(
+  electionId: string,
+  sharesHex: string[]
+): TrusteeSharePayload[] {
+  return sharesHex.map((shareHex, idx) => ({
+    electionId,
+    trusteeIndex: idx + 1,
+    shareHex,
+  }));
+}
+
+function flipLastHexByte(hex: string): string {
+  const lastByte = Number.parseInt(hex.slice(-2), 16);
+  const flipped = (lastByte ^ 0xff).toString(16).padStart(2, "0");
+  return hex.slice(0, -2) + flipped;
+}
+
+describe("Zero-Admin Signed Decrees, Automated Lifecycle & 3-of-5 Shamir Threshold Tally", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("encryptAndSplitElectionPrivateKey & reconstructAndDecryptElectionPrivateKey support any 3-of-5 subset and reject 2 shares or tampering", async () => {
+    const { privateKeyPem } = generateElectionKeyPair();
+    const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+
+    expect(bundle.thresholdK).toBe(3);
+    expect(bundle.totalSharesN).toBe(5);
+    expect(bundle.sharesHex).toHaveLength(5);
+    expect(bundle.encryptedPrivateKey).not.toContain("PRIVATE KEY");
+
+    // Any 3 of 5 subsets reconstruct accurately
+    const subsets = [
+      [0, 1, 2],
+      [0, 2, 4],
+      [1, 3, 4],
+      [2, 3, 4],
+    ];
+    for (const subset of subsets) {
+      const buf = await reconstructAndDecryptElectionPrivateKey({
+        encryptedPrivateKey: bundle.encryptedPrivateKey,
+        keyIv: bundle.keyIv,
+        keyAuthTag: bundle.keyAuthTag,
+        sharesHex: subset.map((i) => bundle.sharesHex[i]),
+      });
+      expect(buf.toString("utf8")).toBe(privateKeyPem);
+      buf.fill(0);
+    }
+
+    // Only 2 shares must fail AES-256-GCM authentication
+    await expect(
+      reconstructAndDecryptElectionPrivateKey({
+        encryptedPrivateKey: bundle.encryptedPrivateKey,
+        keyIv: bundle.keyIv,
+        keyAuthTag: bundle.keyAuthTag,
+        sharesHex: [bundle.sharesHex[0], bundle.sharesHex[1]],
+      })
+    ).rejects.toThrow();
+
+    // Corrupted share must fail AES-256-GCM authentication
+    await expect(
+      reconstructAndDecryptElectionPrivateKey({
+        encryptedPrivateKey: bundle.encryptedPrivateKey,
+        keyIv: bundle.keyIv,
+        keyAuthTag: bundle.keyAuthTag,
+        sharesHex: [
+          bundle.sharesHex[0],
+          bundle.sharesHex[1],
+          flipLastHexByte(bundle.sharesHex[2]),
+        ],
+      })
+    ).rejects.toThrow();
+
+    // Tampered authTag must fail
+    await expect(
+      reconstructAndDecryptElectionPrivateKey({
+        encryptedPrivateKey: bundle.encryptedPrivateKey,
+        keyIv: bundle.keyIv,
+        keyAuthTag: flipLastHexByte(bundle.keyAuthTag),
+        sharesHex: bundle.sharesHex.slice(0, 3),
+      })
+    ).rejects.toThrow();
   });
 
   it("resolves automated time-driven lifecycle transitions (SETUP -> ACTIVE -> CLOSED -> PUBLISHED)", () => {
@@ -125,7 +213,6 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       )
     ).toBe(ElectionStatus.CLOSED);
 
-    // PUBLISHED is terminal regardless of timestamps
     expect(
       computeEffectiveElectionStatus(
         { status: ElectionStatus.PUBLISHED, start_time: start, end_time: end },
@@ -141,7 +228,6 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
     const signed = signTestDecreePayload(payload);
     expect(verifyDecreeSignature(signed)).toEqual({ valid: true });
 
-    // Tampering with title must fail signature verification
     const tampered = {
       ...signed,
       payload: {
@@ -152,7 +238,7 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
     expect(verifyDecreeSignature(tampered).valid).toBe(false);
   });
 
-  it("POST /api/decrees/ingest verifies signature, stores ONLY public_key_pem, syncs eligibility, and returns offline privateKeyPem once", async () => {
+  it("POST /api/decrees/ingest encrypts RSA private key with AES-256-GCM, stores ciphertext+IV+authTag, and returns 5 Shamir trustee shares (no plaintext privateKeyPem)", async () => {
     const payload = buildSampleDecreePayload();
     const signed = signTestDecreePayload(payload);
 
@@ -167,6 +253,8 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       start_time: data.start_time,
       end_time: data.end_time,
       status: data.status,
+      threshold_k: data.threshold_k,
+      total_shares_n: data.total_shares_n,
       decree_number: data.decree_number,
       decree_hash: data.decree_hash,
       ballot_options: [
@@ -210,9 +298,8 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         })
     );
 
-    let response: Response;
     try {
-      response = await ingestDecreeRoute(
+      const response = await ingestDecreeRoute(
         new Request("http://localhost/api/decrees/ingest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -223,24 +310,68 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       expect(response.status).toBe(201);
       const json = (await response.json()) as {
         ingested: boolean;
-        privateKeyPem: string;
-        privateKeyFilename: string;
-        election: { id: string; eligibleCitizenCount: number; status: string };
+        privateKeyPem?: string;
+        threshold: { k: number; n: number };
+        trusteeShares: Array<{
+          electionId: string;
+          trusteeIndex: number;
+          shareHex: string;
+          filename: string;
+        }>;
+        election: {
+          id: string;
+          eligibleCitizenCount: number;
+          status: string;
+          thresholdK: number;
+          totalSharesN: number;
+        };
       };
 
       expect(json.ingested).toBe(true);
-      expect(json.privateKeyPem).toContain("BEGIN PRIVATE KEY");
-      expect(json.privateKeyFilename).toBe(`election_${ELECTION_ID}_private.pem`);
+      expect(json.privateKeyPem).toBeUndefined();
+      expect(json.threshold).toEqual({ k: 3, n: 5 });
+      expect(json.trusteeShares).toHaveLength(5);
+      expect(json.election.thresholdK).toBe(3);
+      expect(json.election.totalSharesN).toBe(5);
       expect(json.election.eligibleCitizenCount).toBe(1);
       expect(json.election.status).toBe("SETUP");
 
-      // Verify DB election.create received public_key_pem and NEVER any private key
+      json.trusteeShares.forEach((share, idx) => {
+        expect(share.electionId).toBe(ELECTION_ID);
+        expect(share.trusteeIndex).toBe(idx + 1);
+        expect(share.shareHex).toMatch(/^[0-9a-f]+$/);
+        expect(share.filename).toBe(
+          `election_${ELECTION_ID}_trustee_${idx + 1}.share`
+        );
+      });
+
+      // Verify DB received encrypted key bundle and NEVER any plaintext RSA private key
       const createdData = electionCreate.mock.calls[0][0].data as Record<
         string,
         unknown
       >;
       expect(String(createdData.public_key_pem)).toContain("BEGIN PUBLIC KEY");
+      expect(typeof createdData.encrypted_private_key).toBe("string");
+      expect(String(createdData.key_iv)).toMatch(/^[0-9a-f]{24}$/);
+      expect(String(createdData.key_auth_tag)).toMatch(/^[0-9a-f]{32}$/);
+      expect(createdData.threshold_k).toBe(3);
+      expect(createdData.total_shares_n).toBe(5);
       expect(JSON.stringify(createdData)).not.toContain("PRIVATE KEY");
+
+      // Reconstruct from returned shares [0, 2, 4] and confirm it decrypts valid RSA key
+      const reconstructedPemBuf = await reconstructAndDecryptElectionPrivateKey({
+        encryptedPrivateKey: String(createdData.encrypted_private_key),
+        keyIv: String(createdData.key_iv),
+        keyAuthTag: String(createdData.key_auth_tag),
+        sharesHex: [
+          json.trusteeShares[0].shareHex,
+          json.trusteeShares[2].shareHex,
+          json.trusteeShares[4].shareHex,
+        ],
+      });
+      expect(reconstructedPemBuf.toString("utf8")).toContain("BEGIN PRIVATE KEY");
+      reconstructedPemBuf.fill(0);
+
       expect(fetchSpy).toHaveBeenCalledWith(
         expect.stringContaining("/api/eligibility/sync-election"),
         expect.objectContaining({
@@ -252,6 +383,10 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         expect.objectContaining({
           data: expect.objectContaining({
             event_type: "DECREE_INGESTED",
+            metadata_json: expect.objectContaining({
+              thresholdK: 3,
+              totalSharesN: 5,
+            }),
           }),
         })
       );
@@ -292,27 +427,33 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
     expect(response.status).toBe(401);
   });
 
-  describe("POST /api/elections/[electionId]/tally (Offline Private-Key Decryption)", () => {
+  describe("POST /api/elections/[electionId]/tally (3-of-5 Shamir Threshold Unlock)", () => {
     it("Invariant #5: rejects tallying while election is ACTIVE (403)", async () => {
       const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const shares = makeSharePayloads(ELECTION_ID, bundle.sharesHex);
       const now = Date.now();
-      const activeElection = {
+
+      mockPrisma.election.findUnique.mockResolvedValue({
         id: ELECTION_ID,
         title: "Active Election",
         status: ElectionStatus.ACTIVE,
         start_time: new Date(now - 60_000),
         end_time: new Date(now + 60_000),
         public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
         ballot_options: [],
-      };
-
-      mockPrisma.election.findUnique.mockResolvedValue(activeElection);
+      });
 
       const response = await tallyElectionRoute(
         new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ privateKeyPem }),
+          body: JSON.stringify({ shares: shares.slice(0, 3) }),
         }),
         { params: Promise.resolve({ id: ELECTION_ID }) }
       );
@@ -321,47 +462,10 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
     });
 
-    it("rejects mismatched offline private key (400)", async () => {
-      const electionKeyPair = generateElectionKeyPair();
-      const wrongKeyPair = generateElectionKeyPair();
-      const now = Date.now();
-
-      mockPrisma.election.findUnique.mockResolvedValue({
-        id: ELECTION_ID,
-        title: "Closed Election",
-        status: ElectionStatus.CLOSED,
-        start_time: new Date(now - 120_000),
-        end_time: new Date(now - 60_000),
-        public_key_pem: electionKeyPair.publicKeyPem,
-        ballot_options: [],
-      });
-
-      mockPrisma.$transaction.mockImplementation(
-        async (callback: (tx: unknown) => Promise<unknown>) =>
-          callback({
-            $executeRaw: vi.fn().mockResolvedValue(1),
-            auditLog: {
-              findFirst: vi.fn().mockResolvedValue(null),
-              create: vi.fn().mockResolvedValue({ id: 1n }),
-            },
-          })
-      );
-
-      const response = await tallyElectionRoute(
-        new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ privateKeyPem: wrongKeyPair.privateKeyPem }),
-        }),
-        { params: Promise.resolve({ id: ELECTION_ID }) }
-      );
-
-      expect(response.status).toBe(400);
-      expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
-    });
-
-    it("Invariant #6: aborts tally certification (409) when audit_logs SHA-256 chain is tampered", async () => {
+    it("rejects fewer than 3 distinct shares (2 shares or duplicate index) with 400", async () => {
       const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const shares = makeSharePayloads(ELECTION_ID, bundle.sharesHex);
       const now = Date.now();
 
       mockPrisma.election.findUnique.mockResolvedValue({
@@ -371,6 +475,157 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         start_time: new Date(now - 120_000),
         end_time: new Date(now - 60_000),
         public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
+        ballot_options: [],
+      });
+
+      const twoSharesRes = await tallyElectionRoute(
+        new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shares: [shares[0], shares[1]] }),
+        }),
+        { params: Promise.resolve({ id: ELECTION_ID }) }
+      );
+      expect(twoSharesRes.status).toBe(400);
+
+      const dupSharesRes = await tallyElectionRoute(
+        new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shares: [shares[0], shares[0], shares[1]] }),
+        }),
+        { params: Promise.resolve({ id: ELECTION_ID }) }
+      );
+      expect(dupSharesRes.status).toBe(400);
+      expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
+    });
+
+    it("rejects shares belonging to a different election with 400", async () => {
+      const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const wrongShares = makeSharePayloads(OTHER_ELECTION_ID, bundle.sharesHex);
+      const now = Date.now();
+
+      mockPrisma.election.findUnique.mockResolvedValue({
+        id: ELECTION_ID,
+        title: "Closed Election",
+        status: ElectionStatus.CLOSED,
+        start_time: new Date(now - 120_000),
+        end_time: new Date(now - 60_000),
+        public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
+        ballot_options: [],
+      });
+
+      const response = await tallyElectionRoute(
+        new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shares: wrongShares.slice(0, 3) }),
+        }),
+        { params: Promise.resolve({ id: ELECTION_ID }) }
+      );
+
+      expect(response.status).toBe(400);
+      const json = (await response.json()) as { error: string };
+      expect(json.error).toContain("Invalid or mismatched trustee shares");
+      expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
+    });
+
+    it("fails cleanly with AES-GCM error (400) on corrupted trustee shares and logs TALLY_SHARE_UNLOCK_FAILED without leaking shareHex", async () => {
+      const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const shares = makeSharePayloads(ELECTION_ID, bundle.sharesHex);
+      const corruptedShare = {
+        ...shares[2],
+        shareHex: flipLastHexByte(shares[2].shareHex),
+      };
+      const now = Date.now();
+
+      mockPrisma.election.findUnique.mockResolvedValue({
+        id: ELECTION_ID,
+        title: "Closed Election",
+        status: ElectionStatus.CLOSED,
+        start_time: new Date(now - 120_000),
+        end_time: new Date(now - 60_000),
+        public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
+        ballot_options: [],
+      });
+
+      const auditCreate = vi.fn().mockResolvedValue({ id: 1n });
+      mockPrisma.$transaction.mockImplementation(
+        async (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({
+            $executeRaw: vi.fn().mockResolvedValue(1),
+            auditLog: {
+              findFirst: vi.fn().mockResolvedValue(null),
+              create: auditCreate,
+            },
+          })
+      );
+
+      const response = await tallyElectionRoute(
+        new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shares: [shares[0], shares[1], corruptedShare],
+          }),
+        }),
+        { params: Promise.resolve({ id: ELECTION_ID }) }
+      );
+
+      expect(response.status).toBe(400);
+      const json = (await response.json()) as { error: string };
+      expect(json.error).toContain("Invalid or mismatched trustee shares");
+      expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
+
+      expect(auditCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            event_type: "TALLY_SHARE_UNLOCK_FAILED",
+          }),
+        })
+      );
+      const auditMeta = JSON.stringify(
+        auditCreate.mock.calls[0][0].data.metadata_json
+      );
+      expect(auditMeta).not.toContain(shares[0].shareHex);
+      expect(auditMeta).not.toContain(corruptedShare.shareHex);
+    });
+
+    it("Invariant #6: aborts tally certification (409) when audit_logs SHA-256 chain is tampered", async () => {
+      const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const shares = makeSharePayloads(ELECTION_ID, bundle.sharesHex);
+      const now = Date.now();
+
+      mockPrisma.election.findUnique.mockResolvedValue({
+        id: ELECTION_ID,
+        title: "Closed Election",
+        status: ElectionStatus.CLOSED,
+        start_time: new Date(now - 120_000),
+        end_time: new Date(now - 60_000),
+        public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
         ballot_options: [],
       });
 
@@ -383,7 +638,7 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ privateKeyPem }),
+          body: JSON.stringify({ shares: shares.slice(0, 3) }),
         }),
         { params: Promise.resolve({ id: ELECTION_ID }) }
       );
@@ -392,11 +647,12 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       expect(mockPrisma.ballotBox.findMany).not.toHaveBeenCalled();
     });
 
-    it("decrypts RSA-OAEP SHA-256 ballots in memory, verifies audit chain, stores certified totals, and transitions to PUBLISHED", async () => {
+    it("reconstructs AES key from 3-of-5 multipart .share files, decrypts RSA-OAEP ballots in RAM, verifies audit chain, and publishes results", async () => {
       const { publicKeyPem, privateKeyPem } = generateElectionKeyPair();
+      const bundle = await encryptAndSplitElectionPrivateKey(privateKeyPem, 5, 3);
+      const shares = makeSharePayloads(ELECTION_ID, bundle.sharesHex);
       const now = Date.now();
 
-      // Encrypt 3 ballots using the browser Web Crypto RSA-OAEP helper (2 for OPT_1, 1 for OPT_2)
       const b1 = await encryptBallotChoice(publicKeyPem, OPT_1_ID);
       const b2 = await encryptBallotChoice(publicKeyPem, OPT_2_ID);
       const b3 = await encryptBallotChoice(publicKeyPem, OPT_1_ID);
@@ -408,6 +664,11 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         start_time: new Date(now - 120_000),
         end_time: new Date(now - 60_000),
         public_key_pem: publicKeyPem,
+        encrypted_private_key: bundle.encryptedPrivateKey,
+        key_iv: bundle.keyIv,
+        key_auth_tag: bundle.keyAuthTag,
+        threshold_k: 3,
+        total_shares_n: 5,
         ballot_options: [
           {
             id: OPT_1_ID,
@@ -466,11 +727,21 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
           })
       );
 
+      const formData = new FormData();
+      for (const idx of [0, 2, 4]) {
+        const share = shares[idx];
+        formData.append(
+          "shares",
+          new File([JSON.stringify(share)], `election_${ELECTION_ID}_trustee_${share.trusteeIndex}.share`, {
+            type: "application/json",
+          })
+        );
+      }
+
       const response = await tallyElectionRoute(
         new Request(`http://localhost/api/elections/${ELECTION_ID}/tally`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ privateKeyPem }),
+          body: formData,
         }),
         { params: Promise.resolve({ id: ELECTION_ID }) }
       );
@@ -482,7 +753,8 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
         totalTalliedBallots: number;
         invalidBallotsCount: number;
         auditChainVerified: boolean;
-        options: Array<{ id: string; certifiedVoteCount: number }>;
+        sharesUsedCount: number;
+        trusteeIndicesUsed: number[];
       };
 
       expect(json.published).toBe(true);
@@ -490,6 +762,8 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
       expect(json.totalTalliedBallots).toBe(3);
       expect(json.invalidBallotsCount).toBe(0);
       expect(json.auditChainVerified).toBe(true);
+      expect(json.sharesUsedCount).toBe(3);
+      expect(json.trusteeIndicesUsed).toEqual([1, 3, 5]);
 
       expect(optionUpdates).toEqual([
         { id: OPT_1_ID, count: 2 },
@@ -516,11 +790,11 @@ describe("Zero-Admin Signed Decrees, Automated Lifecycle & Offline Private-Key T
           }),
         })
       );
-      // Private key must NEVER appear in audit metadata
       const auditMeta = JSON.stringify(
         auditCreate.mock.calls[0][0].data.metadata_json
       );
       expect(auditMeta).not.toContain("PRIVATE KEY");
+      expect(auditMeta).not.toContain(shares[0].shareHex);
     });
   });
 

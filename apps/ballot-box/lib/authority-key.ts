@@ -22,6 +22,14 @@ export function getAuthorityBaseUrl(): string {
   ).replace(/\/+$/, "");
 }
 
+export function getPublicAuthorityBaseUrl(): string {
+  return (
+    process.env.NEXT_PUBLIC_AUTHORITY_URL ??
+    process.env.AUTHORITY_URL ??
+    "http://localhost:3000"
+  ).replace(/\/+$/, "");
+}
+
 export function resetPinnedAuthorityKeyCache(): void {
   globalForPinnedKey.evotingPinnedAuthorityBlindKey = null;
 }
